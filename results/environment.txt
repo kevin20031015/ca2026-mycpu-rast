@@ -1,0 +1,20 @@
+# The revisions and tools the term project is built on
+
+## Baseline revision (git rev-parse HEAD before milestone 1)
+4dbe6df7ee94c24b155552e085edd7da0f146c98
+repository: kevin20031015/ca2026-mycpu-rast, branch ca2026-rast
+content: every T5 exercise filled, on top of the pinned MyCPU revision
+recorded: 2026-12-19T09:10:39Z, results in results/regression-baseline.log
+
+## Pinned starting points (task page)
+sysprog21/ca2026-mycpu   cac8a96ce4a35c8754f85b6d3858fe428bfb78c3  (ancestor of the baseline)
+jserv/tinygl             c2e48591a6bfba1a85f1b87a78dcf1abf7dff57a  (modified on the ca2026-rast branch of a fork)
+dsheffie/hw-rasterizer   bb7fff6dafc185c7c53a2e20555c00de5ce166b1  (reference, read only)
+hwrast-sdlquake          96c5a7a2f920205d40a9adfbad875def65f1d0a1  (submodule of hw-rasterizer, the GLQuake sources of milestone 9)
+
+## Tools
+host: Ubuntu 24.04 LTS on WSL 2 (kernel 5.15.167.4-microsoft-standard-WSL2)
+JDK: OpenJDK 17.0.21.1
+sbt: 1.13.1 (Scala 2.13.18, Chisel 7.16.0, from build.sbt)
+Verilator: 5.054
+RISC-V compiler: xPack riscv-none-elf-gcc 15.2.0
