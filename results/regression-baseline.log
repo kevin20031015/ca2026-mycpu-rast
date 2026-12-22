@@ -1,0 +1,98 @@
+# Regression baseline (before milestone 1)
+date: 2026-12-19T09:10:39Z
+branch: ca2026-rast
+revision: 4dbe6df7ee94c24b155552e085edd7da0f146c98
+upstream pin: cac8a96ce4a35c8754f85b6d3858fe428bfb78c3 (ancestor: yes)
+tree clean: yes
+
+== make test (in 5-soc/): exit 0, 582 s
+[info] - should pass as in a system
+[info] - should pass as in a system
+[info] - should pass as a system without any warning: masters, checkers, crossbar and every slave
+[info] - should be able to fail: a module with an unused input is reported, also as in a system
+[info] - should answer a write without strobes itself, pass on partial strobes, and put a write before a read
+[info] - should pass every rv32ui, rv32um, t3mi and t5bus test
+[info]   + rv32ui: 40 of 40 passed 
+[info]   + rv32um: 8 of 8 passed 
+[info]   + t3mi: 9 of 9 passed 
+[info]   + t5bus: 4 of 4 passed 
+[info] - should pass every rv32ui, rv32um, t3mi and t5bus test
+[info]   + rv32ui: 40 of 40 passed 
+[info]   + rv32um: 8 of 8 passed 
+[info]   + t3mi: 9 of 9 passed 
+[info]   + t5bus: 4 of 4 passed 
+[info] - should pass every rv32ui, rv32um, t3mi and t5bus test
+[info]   + rv32ui: 40 of 40 passed 
+[info]   + rv32um: 8 of 8 passed 
+[info]   + t3mi: 9 of 9 passed 
+[info]   + t5bus: 4 of 4 passed 
+[info] - should report SLVERR and DECERR as an error, from the channel of the transaction
+[info] - should be caught: its unmapped accesses report no error
+[info] Total number of tests run: 116
+[info] Tests: succeeded 116, failed 0, canceled 0, ignored 0, pending 0
+[info] All tests passed.
+
+== make test-programs (in 5-soc/): exit 0, 58 s
+PASS add (exit 0, 1 lines, cycles=1466 instret=580)
+PASS lw (exit 0, 1 lines, cycles=904 instret=365)
+PASS beq (exit 0, 1 lines, cycles=527 instret=221)
+PASS fibonacci (exit 0, 6 lines, cycles=3987500 instret=2552650)
+PASS quicksort (exit 0, 2 lines, cycles=42871 instret=25616)
+PASS sb (exit 0, 11 lines, cycles=23681 instret=10047)
+PASS strings (exit 0, 9 lines, cycles=21200 instret=8580)
+PASS muldiv (exit 0, 31 lines, cycles=252247 instret=92364)
+PASS jit (exit 42, 1 lines, cycles=1728 instret=802)
+PASS qrcode (exit 0, 132 lines, cycles=5920339 instret=3217141)
+PASS dhrystone (exit 0, 17 lines, cycles=546127 instret=273310)
+PASS duremark (exit 0, 7 lines, cycles=1781611 instret=941354)
+PASS ecall (exit 0, 8 lines, cycles=9498 instret=4752)
+PASS irqtrap (exit 0, 4 lines, cycles=49478 instret=31557)
+PASS irqdiv (exit 0, 4 lines, cycles=158583 instret=37557)
+PASS hazards (exit 0, 1 lines, cycles=908 instret=511)
+PASS myhazard (exit 0, 1 lines, cycles=1109 instret=502)
+PASS perf (exit 0, 4 lines, cycles=30577 instret=13007)
+PASS myperf (exit 0, 4 lines, cycles=24622 instret=11071)
+PASS myserial (exit 0, 3 lines, cycles=35488 instret=15702)
+PASS quiz-arith (exit 0, 7 lines, cycles=7311381 instret=3849328)
+PASS quiz-sine (exit 0, 5 lines, cycles=10273813 instret=5557441)
+PASS quiz-nn (exit 0, 7 lines, cycles=8436264 instret=5218776)
+PASS quiz-enc (exit 0, 11 lines, cycles=7588580 instret=4425425)
+check-model (expected): PASS (24 programs, T5, rv32im_zicsr)
+
+== make check-vga check-qr (in 5-soc/): exit 0, 46 s
+  PASS    vgatest-1: equals the golden frame
+  PASS    nyancat-1: equals the golden frame
+  PASS    vgatest-1: differs from the golden frame, as it must
+  PASS    nyancat-1: differs from the golden frame, as it must
+  PASS    qr-classic: decodes to https://github.com/sysprog21/ca2026-mycpu
+  PASS    qr-color: decodes to https://github.com/sysprog21/ca2026-mycpu
+  PASS    qr-dots: decodes to https://github.com/sysprog21/ca2026-mycpu
+  PASS    qr-rounded: decodes to https://github.com/sysprog21/ca2026-mycpu
+  PASS    qr-gradient: decodes to https://github.com/sysprog21/ca2026-mycpu
+  PASS    qr-logo: decodes to https://github.com/sysprog21/ca2026-mycpu
+  PASS    qr-classic: equals the golden frame
+  PASS    qr-color: equals the golden frame
+  PASS    qr-dots: equals the golden frame
+  PASS    qr-rounded: equals the golden frame
+  PASS    qr-gradient: equals the golden frame
+  PASS    qr-logo: equals the golden frame
+  PASS    qr-classic: does not decode, as it must (read: '')
+  PASS    qr-color: does not decode, as it must (read: '')
+  PASS    qr-dots: does not decode, as it must (read: '')
+  PASS    qr-rounded: does not decode, as it must (read: '')
+  PASS    qr-gradient: does not decode, as it must (read: '')
+  PASS    qr-logo: does not decode, as it must (read: '')
+
+== make check-shell (in 5-soc/): exit 0, 34 s
+  PASS    console on PUTC: the session printed the expected text (239 lines)
+  PASS    console on the UART: the session printed the expected text (239 lines)
+  PASS    qr-classic: decodes to https://github.com/sysprog21/ca2026-mycpu
+  PASS    qr-logo-text: decodes to sysprog21
+  PASS    qr-classic: equals the golden frame
+  PASS    nyancat-1: equals the golden frame
+
+== make act4 (in 5-soc/): exit 0, 7 s
+  RESULT: All 101 tests passed.
+  suite            expected      ran   passed
+  PASS: 101 tests in 10 suites
+
