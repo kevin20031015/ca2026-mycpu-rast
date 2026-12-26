@@ -1,15 +1,23 @@
 package mycpu.soc
 
-/** The software model of the rasterizer, bit-exact with [[RasterWalker]].
+/** The software model of the rasterizer, bit-exact with [[RasterWalker]] and [[RasterCore]].
   *
   * Milestone 1: triangle setup from vertices in 1/32 pixel, and the coverage of a set-up triangle.
   * Setup works in 64 bits and checks that every value the hardware holds fits in 32.
+  *
+  * Milestone 2: the z, R, G and B planes, the depth buffer and the depth test, clear, and swap
+  * ([[Frame]]).
   */
 object RasterModel {
-  import Rasterizer.{Height, Width}
+  import Rasterizer.{ChannelMax, ColorFracBits, ColorPlanes, DepthFracBits, DepthMax, Height, Opaque, Pixels, Width}
 
   final case class Edge(e: Long, stepX: Long, stepY: Long)
   final case class Setup(xmin: Int, ymin: Int, xmax: Int, ymax: Int, edges: Seq[Edge])
+
+  /** A plane as the hardware holds it: start value and steps, each a signed 32-bit value. */
+  final case class Plane(start: Long, stepX: Long, stepY: Long) {
+    require(Seq(start, stepX, stepY).forall(fits32), s"$this does not fit in 32 bits")
+  }
 
   /** One row of the vector file: the vertices as given, and what setup and coverage must give. */
   final case class Vector(id: Int, vertices: Seq[(Long, Long)], setup: Option[Setup], covered: Int)
@@ -20,6 +28,9 @@ object RasterModel {
   private def ceilDiv(a: Long, b: Long): Long = -Math.floorDiv(-a, b)
 
   def fits32(v: Long): Boolean = v >= Int.MinValue && v <= Int.MaxValue
+
+  /** The low 32 bits of `v`, as a signed value. */
+  def wrap32(v: Long): Long = v.toInt.toLong
 
   /** Setup of a triangle (X, Y in 1/32 pixel); None when it is skipped: no area, or no pixel center
     * in the frame.
@@ -77,6 +88,105 @@ object RasterModel {
       x <- s.xmin to s.xmax
       if s.edges.forall(ed => value(ed, s, x, y) >= 0)
     } yield y * Width + x
+
+  /** The value of a plane at pixel (x, y) as the walker steps it: in 32 bits, with wrap-around. */
+  def planeAt(p: Plane, s: Setup, x: Int, y: Int): Long =
+    wrap32(p.start + (x - s.xmin).toLong * p.stepX + (y - s.ymin).toLong * p.stepY)
+
+  /** A plane value floored to an integer (dropping `frac` bits) and clamped to 0 to `max`. */
+  private def clampOf(v: Long, frac: Int, max: Int): Int = math.min(max.toLong, math.max(0L, v >> frac)).toInt
+
+  /** The depth of a z plane value: floored to an integer, clamped to 0 to 65535. */
+  def depthOf(z: Long): Int = clampOf(z, DepthFracBits, DepthMax)
+
+  /** The RGB565 color of R, G and B plane values: each floored to an integer, clamped to 0 to 255,
+    * shifted right by 3, 2 and 3, and packed.
+    */
+  def colorOf(rgb: Seq[Long]): Int = {
+    val Seq(r, g, b) = rgb.map(clampOf(_, ColorFracBits, ChannelMax))
+    (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3)
+  }
+
+  /** The exact value, in floating point, at the center of pixel (`x`, `y`) of the plane through the
+    * vertices (in 1/32 pixel) with values `vs`, and the plane's gradients per pixel in x and in y.
+    */
+  private def exactPlane(vertices: Seq[(Long, Long)], vs: Seq[Double], x: Int, y: Int): (Double, Double, Double) = {
+    val Seq((x0, y0), (x1, y1), (x2, y2)) = vertices.map { case (x, y) => (x / 32.0, y / 32.0) }
+    val det                               = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    val dx                                = ((vs(1) - vs(0)) * (y2 - y0) - (y1 - y0) * (vs(2) - vs(0))) / det
+    val dy                                = ((x1 - x0) * (vs(2) - vs(0)) - (vs(1) - vs(0)) * (x2 - x0)) / det
+    (vs(0) + dx * (x + 0.5 - x0) + dy * (y + 0.5 - y0), dx, dy)
+  }
+
+  /** A plane for test vectors (not the setup of the driver): the plane through the vertices (in
+    * 1/32 pixel) with values `vs`, at the first pixel center of the scan range, each value rounded
+    * to the nearest 2^-`frac` and wrapped to 32 bits.
+    */
+  def planeThrough(vertices: Seq[(Long, Long)], vs: Seq[Double], s: Setup, frac: Int): Plane = {
+    val (v, dx, dy)            = exactPlane(vertices, vs, s.xmin, s.ymin)
+    def fixed(t: Double): Long = wrap32(math.round(t * (1L << frac)))
+    Plane(fixed(v), fixed(dx), fixed(dy))
+  }
+
+  /** A z plane through the vertices with depths `zs` (0 to 65535). */
+  def zPlane(vertices: Seq[(Long, Long)], zs: Seq[Double], s: Setup): Plane =
+    planeThrough(vertices, zs, s, DepthFracBits)
+
+  /** R, G and B planes through the vertices with colors `rgbs` (three channels 0 to 255 each). */
+  def colorPlanes(vertices: Seq[(Long, Long)], rgbs: Seq[Seq[Double]], s: Setup): Seq[Plane] =
+    (0 until ColorPlanes).map(k => planeThrough(vertices, rgbs.map(_(k)), s, ColorFracBits))
+
+  /** A z plane of one depth over the whole triangle. */
+  def flatZ(depth: Int): Plane = Plane(depth.toLong << DepthFracBits, 0, 0)
+
+  /** R, G and B planes of one color over the whole triangle (255 is 255 x 65536). */
+  def flatColor(r: Int, g: Int, b: Int): Seq[Plane] = Seq(r, g, b).map(c => Plane(c.toLong << ColorFracBits, 0, 0))
+
+  /** A triangle to draw, with its planes and its per-triangle state ([[RasterDraw]]). */
+  final case class Draw(
+      setup: Setup,
+      z: Plane,
+      color: Seq[Plane],
+      mode: Int = Opaque,
+      zTest: Boolean = true,
+      zWrite: Boolean = true
+  )
+
+  /** A clear ([[RasterClear]]). */
+  final case class Clear(color: Boolean, depth: Boolean, colorValue: Int = 0, depthValue: Int = DepthMax)
+
+  /** The buffers of [[RasterCore]]: two color buffers, of which `front` is shown, one depth buffer,
+    * and the count of swaps. A buffer that the hardware has not cleared holds unknown words; the
+    * model starts them at 0, so compare only what a clear has written.
+    */
+  final class Frame {
+    val color      = Array.fill(2, Pixels)(0)
+    val depth      = Array.fill(Pixels)(0)
+    var front      = 0
+    var frameCount = 0L
+    def back: Int  = 1 - front
+
+    def draw(d: Draw): Unit =
+      for (p <- coverage(d.setup)) {
+        val (x, y) = (p % Width, p / Width)
+        val z      = depthOf(planeAt(d.z, d.setup, x, y))
+        val pass   = !d.zTest || (if (d.mode == Opaque) z < depth(p) else z <= depth(p))
+        if (pass) {
+          color(back)(p) = colorOf(d.color.map(planeAt(_, d.setup, x, y)))
+          if (d.zWrite && d.mode == Opaque) depth(p) = z
+        }
+      }
+
+    def clear(c: Clear): Unit = {
+      if (c.color) java.util.Arrays.fill(color(back), c.colorValue)
+      if (c.depth) java.util.Arrays.fill(depth, c.depthValue)
+    }
+
+    def swap(): Unit = {
+      front = back
+      frameCount += 1
+    }
+  }
 
   /** The vector file: comma-separated decimal integers, a header line, empty fields kept. */
   def loadVectors(resource: String): Seq[Vector] = {
