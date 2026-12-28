@@ -355,4 +355,53 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       compare(c, f, everyPixel, "after empty scan ranges and a sliver")
     }
   }
+
+  it should "follow the depth rule of each mode on ties, write depth only when allowed, and clamp colors" in {
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f                                      = new Frame
+      val tri                                    = setupOf(1)
+      def step(what: String, draws: Draw*): Unit = {
+        clear(c, f, Clear(color = true, depth = true))
+        draws.foreach(draw(c, f, _))
+        waitIdle(c)
+        swap(c, f)
+        compare(c, f, around(tri), what)
+      }
+      val base = Draw(tri, flatZ(1000), color = blue)
+      for (mode <- 0 to 3) {
+        // The same depth again: opaque fails (<), the others pass (<=)
+        step(s"a tie in mode $mode", base, Draw(tri, flatZ(1000), color = red, mode = mode))
+        // Nearer: every mode passes, and only opaque writes its depth
+        step(s"nearer in mode $mode", base, Draw(tri, flatZ(500), color = red, mode = mode))
+        // Farther with the test off: every mode passes, and only opaque writes its depth, as in the reference
+        step(s"the test off in mode $mode", base, Draw(tri, flatZ(60000), color = red, mode = mode, zTest = false))
+      }
+      step("zWrite off", base, Draw(tri, flatZ(500), color = red, zWrite = false))
+      step("zWrite off, then a farther one passes", Draw(tri, flatZ(500), color = red, zWrite = false), base)
+      step("the test off, zWrite off", base, Draw(tri, flatZ(60000), color = red, zTest = false, zWrite = false))
+      // A sloped plane that crosses a flat one, and a plane whose values leave the depth range
+      step(
+        "crossing planes",
+        base,
+        Draw(
+          tri,
+          zPlane(Seq((320L, 320L), (1600L, 320L), (320L, 1600L)), Seq(0.0, 2000.0, 2000.0), tri),
+          color = red
+        )
+      )
+      val raw = coverage(tri).map(p => planeAt(wild, tri, p % Width, p / Width) >> DepthFracBits)
+      assert(raw.exists(_ < 0) && raw.exists(_ > DepthMax), "the wild plane leaves the depth range at both ends")
+      step("depths clamped at both ends", Draw(tri, wild, color = red))
+
+      // Color planes, sloped, whose channels leave 0 to 255 at both ends
+      val corners = Seq((320L, 320L), (1600L, 320L), (320L, 1600L))
+      val rgbs    = Seq(Seq(-60.0, 300.0, 128.0), Seq(300.0, 128.0, -60.0), Seq(128.0, -60.0, 300.0))
+      val shaded  = colorPlanes(corners, rgbs, tri)
+      val chan    = for (pl <- shaded; p <- coverage(tri)) yield planeAt(pl, tri, p % Width, p / Width) >> ColorFracBits
+      assert(chan.exists(_ < 0) && chan.exists(_ > ChannelMax), "the shaded planes leave 0 to 255 at both ends")
+      step("color planes clamped at both ends", Draw(tri, flatZ(500), shaded))
+      step("wild color planes", Draw(tri, flatZ(500), wildColor))
+    }
+  }
 }
