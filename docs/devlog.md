@@ -41,3 +41,27 @@ Result: 3 of 3 passed (49 s).
 
 Directed cases: fill rule and shared edges (IDs 1 and 2, IDs 10 and 11), sub-pixel vertices
 (IDs 4, 8 and 9), and stalls.
+
+## Milestone 2: depth buffer and depth test, clear, and swap
+
+`RasterCore` in the same file: two RGB565 color buffers and one 16-bit depth buffer, with Draw,
+Clear and Swap commands.
+
+```
+sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RasterizerSpec"
+```
+
+Result: 7 of 7 passed (2 min 24 s).
+
+```
+[info] RasterCore
+[info] - should clear the back buffer, show it only after a swap and a vertical blank, and count frames
+[info] - should keep the nearer pixel whatever the order of drawing
+[info] - should follow the depth rule of each mode on ties, write depth only when allowed, and clamp colors
+[info] - should match the model on 300 random triangles, seed 1
+[info]   + 300 triangles, 146595 covered pixels
+[info] Tests: succeeded 7, failed 0, canceled 0, ignored 0, pending 0
+```
+
+Directed cases: depth ties in each blend mode, depth test and depth writes on and off, clamping,
+clear, and swap.

@@ -10,6 +10,9 @@ import scala.collection.mutable.ArrayBuffer
   *
   * Milestone 1: [[RasterWalker]] against [[RasterModel.coverage]], on the twelve triangles of
   * `m1-vectors-v0.3.csv`, which has their edges too.
+  *
+  * Milestone 2: [[RasterCore]] against [[RasterModel.Frame]]: depth test and depth writes, clear,
+  * swap, and the cycles each command takes.
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   import Rasterizer.{ChannelMax, ColorFracBits, DepthFracBits, DepthMax, Height, Pixels, Width}
@@ -402,6 +405,41 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       assert(chan.exists(_ < 0) && chan.exists(_ > ChannelMax), "the shaded planes leave 0 to 255 at both ends")
       step("color planes clamped at both ends", Draw(tri, flatZ(500), shaded))
       step("wild color planes", Draw(tri, flatZ(500), wildColor))
+    }
+  }
+
+  it should "match the model on 300 random triangles, seed 1" in {
+    val rng                      = new scala.util.Random(1)
+    def triangle(): Option[Draw] = {
+      val (cx, cy) = (rng.between(-40.0, Width + 40.0), rng.between(-40.0, Height + 40.0))
+      val vertices = Seq.fill(3)((quantize(cx + rng.between(-48.0, 48.0)), quantize(cy + rng.between(-48.0, 48.0))))
+      val zs       = Seq.fill(3)(rng.between(0.0, DepthMax.toDouble))
+      val rgbs     = Seq.fill(3)(Seq.fill(3)(rng.between(0.0, ChannelMax + 1.0)))
+      def chance(p: Double) = rng.nextDouble() < p
+      def anyPlane()        = Plane(rng.nextInt().toLong, rng.nextInt().toLong, rng.nextInt().toLong)
+      setup(vertices).map { s =>
+        val z     = if (chance(0.8)) zPlane(vertices, zs, s) else anyPlane()
+        val color = if (chance(0.8)) colorPlanes(vertices, rgbs, s) else Seq.fill(3)(anyPlane())
+        Draw(s, z, color, mode = rng.nextInt(4), zTest = chance(0.9), zWrite = chance(0.9))
+      }
+    }
+    val draws = Iterator.continually(triangle()).flatten.take(300).toSeq
+
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      // Both color buffers cleared, then three frames of 100 triangles, each compared: a frame draws
+      // over the buffer shown two swaps before, and over the depth of every frame before
+      clear(c, f, Clear(color = true, depth = true, colorValue = 0x0000, depthValue = DepthMax))
+      swap(c, f)
+      clear(c, f, Clear(color = true, depth = false, colorValue = 0x0000))
+      for ((frame, k) <- draws.grouped(100).zipWithIndex) {
+        frame.foreach(draw(c, f, _))
+        waitIdle(c)
+        swap(c, f)
+        compare(c, f, everyPixel, s"after random triangle ${100 * k + frame.size}")
+      }
+      info(s"${draws.size} triangles, ${draws.map(d => coverage(d.setup).size).sum} covered pixels")
     }
   }
 }
