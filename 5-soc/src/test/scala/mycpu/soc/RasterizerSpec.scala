@@ -27,6 +27,9 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
 
   private def at(p: Int): String = s"(${p % Width},${p / Width})"
 
+  /** The point (x, y) in whole pixels, as a vertex in 1/32 pixel. */
+  private def corner(x: Int, y: Int): (Long, Long) = (x * 32L, y * 32L)
+
   /** Planes whose values wrap around and leave the depth and channel ranges, to test the stepping. */
   private val wild      = Plane(0x7fff0000L, 0x01234567L, -0x0fedcba9L)
   private val wildColor =
@@ -374,6 +377,57 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       draw(c, f, Draw(sliver, flatZ(0), color = white))
       swap(c, f)
       compare(c, f, everyPixel, "after empty scan ranges and a sliver")
+    }
+  }
+
+  it should "take the next command in the cycle the last pixel of a triangle writes, and keep that write" in {
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f    = new Frame
+      val tri  = setupOf(2) // the lower right half of the square, whose last pixel, (49,49), is covered
+      val next = setup(Seq(corner(49, 49), corner(60, 49), corner(49, 60))).getOrElse(fail("no triangle"))
+      assert(coverage(tri).last == pixel(49, 49) && (tri.xmax, tri.ymax) == (49, 49), "(49,49) ends the scan of ID 2")
+      assert(coverage(next).head == pixel(49, 49) && (next.xmin, next.ymin) == (49, 49), "(49,49) starts the other")
+      val region = (around(tri) ++ around(next) :+ pixel(0, 0)).distinct
+
+      // Draws a triangle; the core can take the next command while its last pixel still writes
+      def drawTail(d: Draw): Unit = {
+        draw(c, f, d)
+        assert(c.io.busy.peek().litToBoolean, "the last pixel writes in the cycle the next command can be taken")
+      }
+
+      // A clear of the depth alone at once: the last pixel keeps its color
+      clear(c, f, Clear(color = true, depth = true))
+      drawTail(Draw(tri, flatZ(1000), red))
+      clear(c, f, Clear(color = false, depth = true, depthValue = 0x8000))
+      swap(c, f)
+      compare(c, f, region, "a clear right after the last pixel")
+
+      // A swap at once, with the vertical blank in the next cycle: the last pixel is shown
+      clear(c, f, Clear(color = true, depth = true))
+      drawTail(Draw(tri, flatZ(1000), green))
+      swap(c, f, wait = 0)
+      compare(c, f, region, "a swap right after the last pixel")
+
+      // A triangle at once that starts on the last pixel, at the same depth: it reads the depth
+      // just written, so, opaque, it fails there
+      clear(c, f, Clear(color = true, depth = true))
+      drawTail(Draw(tri, flatZ(1000), red))
+      draw(c, f, Draw(next, flatZ(1000), blue))
+      waitIdle(c)
+      swap(c, f)
+      compare(c, f, region, "a triangle that starts on the last pixel")
+      assert(f.color(f.front)(pixel(49, 49)) == 0xf800, "(49,49) keeps the color of ID 2")
+
+      // A triangle at once in another mode, with the test and depth writes off: the last pixel
+      // writes its depth by the state of its own triangle
+      clear(c, f, Clear(color = true, depth = true))
+      drawTail(Draw(tri, flatZ(1000), red))
+      draw(c, f, Draw(setupOf(5), flatZ(0), white, mode = 2, zTest = false, zWrite = false))
+      waitIdle(c)
+      swap(c, f)
+      compare(c, f, region, "a triangle in another mode right after the last pixel")
+      assert(f.depth(pixel(49, 49)) == 1000, "(49,49) has the depth of ID 2")
     }
   }
 
