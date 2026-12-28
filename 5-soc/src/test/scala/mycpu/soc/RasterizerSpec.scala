@@ -145,6 +145,24 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     assert((mask(10) | mask(11)) == screen, "ID 10 and ID 11 cover all 76,800 pixels")
   }
 
+  it should "come out of the setup of the model, which skips the degenerate and off-screen triangles" in {
+    for (v <- vectors)
+      assert(setup(v.vertices) == v.setup, s"ID ${v.id}: the setup of the model differs from the file")
+    assert(vectors.filter(_.setup.isEmpty).map(_.id) == Seq(6, 7, 12), "IDs 6, 7 and 12 are skipped")
+
+    // The vertices of IDs 8 and 9 in pixels: negative coordinates, and
+    // ties, which round away from zero
+    val inPixels = Seq(
+      8 -> Seq((-2.05, -2.03), (4.05, -2.03), (-2.05, 4.03)),
+      9 -> Seq((-2.015625, -2.015625), (4.015625, -2.015625), (-2.015625, 4.015625))
+    )
+    for ((id, pixels) <- inPixels) {
+      val got = pixels.map { case (x, y) => (quantize(x), quantize(y)) }
+      assert(vectors.find(_.id == id).exists(_.vertices == got), s"ID $id: the vertices quantize to $got")
+    }
+    assert(quantize(10.5) == 336 && quantize(0.0) == 0, "10.5 pixels is 336, and 0 is 0")
+  }
+
   behavior of "RasterWalker"
 
   it should "cover the pixels of the model in scan order, one pixel per cycle" in {
