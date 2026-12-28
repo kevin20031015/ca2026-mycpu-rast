@@ -12,7 +12,7 @@ import scala.collection.mutable.ArrayBuffer
   * `m1-vectors-v0.3.csv`, which has their edges too.
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
-  import Rasterizer.{Height, Width}
+  import Rasterizer.{ChannelMax, ColorFracBits, DepthFracBits, DepthMax, Height, Pixels, Width}
   import RasterModel._
 
   private val vectors = loadVectors("/rast/m1-vectors-v0.3.csv")
@@ -24,7 +24,25 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
 
   private def at(p: Int): String = s"(${p % Width},${p / Width})"
 
-  private def pokeSetup(b: RasterSetup, s: Setup): Unit = {
+  /** Planes whose values wrap around and leave the depth and channel ranges, to test the stepping. */
+  private val wild      = Plane(0x7fff0000L, 0x01234567L, -0x0fedcba9L)
+  private val wildColor =
+    Seq(
+      Plane(0x00ff8000L, 0x00456789L, -0x00abcdefL),
+      Plane(-0x10000L, 0x7fedcba9L, 0x10000L),
+      Plane(0x1000000L, -0x3333L, 0x12345678L)
+    )
+
+  private val (red, green, blue, white) =
+    (flatColor(255, 0, 0), flatColor(0, 255, 0), flatColor(0, 0, 255), flatColor(255, 255, 255))
+
+  private def pokePlane(b: RasterPlane, p: Plane): Unit = {
+    b.start.poke(p.start.S(Rasterizer.PlaneBits.W))
+    b.stepX.poke(p.stepX.S(Rasterizer.PlaneBits.W))
+    b.stepY.poke(p.stepY.S(Rasterizer.PlaneBits.W))
+  }
+
+  private def pokeSetup(b: RasterSetup, s: Setup, z: Plane, color: Seq[Plane]): Unit = {
     b.xmin.poke(s.xmin.U)
     b.ymin.poke(s.ymin.U)
     b.xmax.poke(s.xmax.U)
@@ -34,6 +52,8 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       b.edge(i).stepX.poke(ed.stepX.S(Rasterizer.EdgeBits.W))
       b.edge(i).stepY.poke(ed.stepY.S(Rasterizer.EdgeBits.W))
     }
+    pokePlane(b.z, z)
+    for ((p, k) <- color.zipWithIndex) pokePlane(b.color(k), p)
   }
 
   // ---- RasterWalker ----
@@ -51,11 +71,12 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     c.reset.poke(false.B)
   }
 
-  /** Hands `s` to the walker and takes its fragments; `ready(n, valid)` gives `frag.ready` in a
-    * cycle in which `n` fragments have been taken so far.
+  /** Hands `s` with the wild planes to the walker and takes its fragments, checking the plane values
+    * at each; `ready(n, valid)` gives `frag.ready` in a cycle in which `n` fragments have been taken
+    * so far.
     */
   private def scan(c: RasterWalker, s: Setup, ready: (Int, Boolean) => Boolean): Scan = {
-    pokeSetup(c.io.setup.bits, s)
+    pokeSetup(c.io.setup.bits, s, wild, wildColor)
     c.io.setup.valid.poke(true.B)
     assert(c.io.setup.ready.peek().litToBoolean, "an idle walker takes a setup")
     c.clock.step()
@@ -73,6 +94,11 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       val p      = pixel(x, y)
       for (h <- held)
         assert(valid && p == h, s"cycle $cycles: the waiting fragment ${at(h)} was dropped or changed")
+      if (valid) {
+        val got  = (c.io.frag.bits.z +: c.io.frag.bits.color).map(_.peek().litValue.toLong)
+        val want = (wild +: wildColor).map(planeAt(_, s, x, y))
+        assert(got == want, s"cycle $cycles: the plane values at ${at(p)} are $got, want $want")
+      }
       val r = ready(frags.size, valid)
       c.io.frag.ready.poke(r.B)
       if (valid && r) frags += p
@@ -156,6 +182,177 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
         assert(r.frags == want, s"ID $id, random stalls: ${firstDifference(r.frags, want)}")
         assert(r.cycles == area(s) + r.stalls, s"ID $id: one cycle per stall")
       }
+    }
+  }
+
+  // ---- RasterCore ----
+
+  /** The cycles a clear that writes something takes, from its handshake to the next command. */
+  private val ClearCycles = Pixels + 1
+
+  private def init(c: RasterCore): Unit = {
+    c.io.cmd.valid.poke(false.B)
+    c.io.vblank.poke(false.B)
+    c.io.scan.addr.poke(0.U)
+    c.io.depth.addr.poke(0.U)
+    c.reset.poke(true.B)
+    c.clock.step()
+    c.reset.poke(false.B)
+  }
+
+  /** Hands a command to the core, and checks that the core takes the next one exactly `cycles`
+    * cycles after the handshake.
+    */
+  private def issue(c: RasterCore, cycles: Int)(fill: RasterCommand => Unit): Unit = {
+    assert(c.io.cmd.ready.peek().litToBoolean, "the core takes a command")
+    fill(c.io.cmd.bits)
+    c.io.cmd.valid.poke(true.B)
+    c.clock.step()
+    c.io.cmd.valid.poke(false.B)
+    if (cycles > 1) {
+      c.clock.step(cycles - 2)
+      assert(!c.io.cmd.ready.peek().litToBoolean, s"the command ends before cycle $cycles")
+      c.clock.step()
+    }
+    assert(c.io.cmd.ready.peek().litToBoolean, s"the command does not end in cycle $cycles")
+  }
+
+  private def draw(c: RasterCore, f: Frame, d: Draw): Unit = {
+    issue(c, area(d.setup) + 1) { b =>
+      b.op.poke(RasterOp.Draw)
+      b.draw.mode.poke(d.mode.U)
+      b.draw.zTest.poke(d.zTest.B)
+      b.draw.zWrite.poke(d.zWrite.B)
+      pokeSetup(b.draw.setup, d.setup, d.z, d.color)
+    }
+    f.draw(d)
+  }
+
+  private def clear(c: RasterCore, f: Frame, cl: Clear): Unit = {
+    issue(c, if (cl.color || cl.depth) ClearCycles else 1) { b =>
+      b.op.poke(RasterOp.Clear)
+      b.clear.color.poke(cl.color.B)
+      b.clear.depth.poke(cl.depth.B)
+      b.clear.colorValue.poke(cl.colorValue.U)
+      b.clear.depthValue.poke(cl.depthValue.U)
+    }
+    f.clear(cl)
+  }
+
+  /** A swap: it waits `wait` cycles for the next vertical blank, which swaps the buffers at once. */
+  private def swap(c: RasterCore, f: Frame, wait: Int = 20): Unit = {
+    val count = c.io.frameCount.peek().litValue
+    assert(count == f.frameCount, "the frame count before the swap")
+    assert(c.io.cmd.ready.peek().litToBoolean, "the core takes a swap")
+    c.io.cmd.bits.op.poke(RasterOp.Swap)
+    c.io.cmd.valid.poke(true.B)
+    c.clock.step()
+    c.io.cmd.valid.poke(false.B)
+    for (i <- 0 until wait) {
+      assert(c.io.swapPending.peek().litToBoolean, s"cycle $i of the wait: the swap is pending")
+      assert(!c.io.cmd.ready.peek().litToBoolean, s"cycle $i of the wait: no command is taken")
+      assert(c.io.frameCount.peek().litValue == count, s"cycle $i of the wait: the frame count holds")
+      c.clock.step()
+    }
+    c.io.vblank.poke(true.B)
+    c.clock.step()
+    c.io.vblank.poke(false.B)
+    assert(!c.io.swapPending.peek().litToBoolean, "the vertical blank ends the swap")
+    assert(c.io.frameCount.peek().litValue == count + 1, "the vertical blank counts one frame")
+    assert(c.io.cmd.ready.peek().litToBoolean, "the core takes a command after the swap")
+    f.swap()
+  }
+
+  /** Reads the front color buffer and the depth buffer at `pixels` and compares them with `f`. */
+  private def compare(c: RasterCore, f: Frame, pixels: Seq[Int], what: String): Unit = {
+    var colorBad, depthBad = Seq.empty[Int]
+    for (p <- pixels) {
+      c.io.scan.addr.poke(p.U)
+      c.io.depth.addr.poke(p.U)
+      c.clock.step()
+      if (c.io.scan.data.peek().litValue != f.color(f.front)(p)) colorBad :+= p
+      if (c.io.depth.data.peek().litValue != f.depth(p)) depthBad :+= p
+    }
+    def report(bad: Seq[Int], name: String, want: Int => Int) =
+      bad.headOption.map(p => f"$what: $name differs at ${bad.size} pixels, first ${at(p)}, want 0x${want(p)}%04x")
+    val problems =
+      report(colorBad, "the front color", f.color(f.front)(_)).toSeq ++ report(depthBad, "the depth", f.depth(_))
+    assert(problems.isEmpty, problems.mkString("; "))
+  }
+
+  private val everyPixel = 0 until Pixels
+
+  /** The pixels of the scan range of `s` and a margin of 2 around it. */
+  private def around(s: Setup): Seq[Int] =
+    for {
+      y <- math.max(0, s.ymin - 2) to math.min(Height - 1, s.ymax + 2)
+      x <- math.max(0, s.xmin - 2) to math.min(Width - 1, s.xmax + 2)
+    } yield pixel(x, y)
+
+  private def waitIdle(c: RasterCore): Unit = {
+    var n = 0
+    while (c.io.busy.peek().litToBoolean) { c.clock.step(); n += 1; assert(n < 10, "the core stays busy") }
+  }
+
+  behavior of "RasterCore"
+
+  it should "clear the back buffer, show it only after a swap and a vertical blank, and count frames" in {
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      clear(c, f, Clear(color = true, depth = true, colorValue = 0x1234, depthValue = DepthMax))
+      assert(!c.io.busy.peek().litToBoolean, "a clear ends with its last write")
+      clear(c, f, Clear(color = false, depth = false))
+
+      // A vertical blank without a pending swap changes nothing
+      c.io.vblank.poke(true.B)
+      c.clock.step()
+      c.io.vblank.poke(false.B)
+      assert(c.io.frameCount.peek().litValue == 0, "no swap, no frame")
+
+      swap(c, f, wait = 100)
+      compare(c, f, everyPixel, "after the first swap")
+
+      // The next clear goes into the other buffer, and only its color
+      clear(c, f, Clear(color = true, depth = false, colorValue = 0xf800))
+      compare(c, f, everyPixel, "the front buffer after the back one is cleared")
+      swap(c, f, wait = 0)
+      compare(c, f, everyPixel, "after the second swap")
+
+      // Only the depth
+      clear(c, f, Clear(color = false, depth = true, depthValue = 0x8000))
+      swap(c, f, wait = 3)
+      compare(c, f, everyPixel, "after a clear of the depth alone")
+      assert(c.io.frameCount.peek().litValue == 3)
+    }
+  }
+
+  it should "keep the nearer pixel whatever the order of drawing" in {
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f    = new Frame
+      val near = Draw(setupOf(1), flatZ(1000), color = red)     // the 40 x 40 square, upper left half
+      val far  = Draw(setupOf(10), flatZ(50000), color = green) // the upper left half of the frame
+      for ((order, k) <- Seq(Seq(near, far), Seq(far, near)).zipWithIndex) {
+        clear(c, f, Clear(color = true, depth = true))
+        order.foreach(draw(c, f, _))
+        waitIdle(c)
+        swap(c, f)
+        compare(c, f, everyPixel, s"order $k")
+      }
+
+      // An empty scan range takes one cycle and writes nothing. So does a sliver between the pixel
+      // centers, whose scan range is not empty, in one cycle per pixel of the range
+      clear(c, f, Clear(color = true, depth = true))
+      draw(c, f, Draw(Setup(5, 5, 4, 5, setupOf(1).edges), flatZ(0), color = white))
+      draw(c, f, Draw(Setup(5, 6, 5, 5, setupOf(1).edges), flatZ(0), color = white))
+      val sliver =
+        setup(Seq((20.0, 20.5), (23.0, 23.5), (20.1, 20.5)).map { case (x, y) => (quantize(x), quantize(y)) })
+          .getOrElse(fail("the sliver has no scan range"))
+      assert(area(sliver) > 0 && coverage(sliver).isEmpty, "the sliver covers no pixel of its scan range")
+      draw(c, f, Draw(sliver, flatZ(0), color = white))
+      swap(c, f)
+      compare(c, f, everyPixel, "after empty scan ranges and a sliver")
     }
   }
 }
