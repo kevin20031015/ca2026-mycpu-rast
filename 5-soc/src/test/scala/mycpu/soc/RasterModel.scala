@@ -7,6 +7,10 @@ package mycpu.soc
   *
   * Milestone 2: the z, R, G and B planes, the depth buffer and the depth test, clear, and swap
   * ([[Frame]]).
+  *
+  * Milestone 3: Gouraud color, interpolated affine in screen space as in the reference: R, G and B
+  * planes through the vertex colors ([[colorPlanes]]), and the exact interpolation they
+  * approximate ([[exactAt]]).
   */
 object RasterModel {
   import Rasterizer.{ChannelMax, ColorFracBits, ColorPlanes, DepthFracBits, DepthMax, Height, Opaque, Pixels, Width}
@@ -117,6 +121,12 @@ object RasterModel {
     val dy                                = ((x1 - x0) * (vs(2) - vs(0)) - (vs(1) - vs(0)) * (x2 - x0)) / det
     (vs(0) + dx * (x + 0.5 - x0) + dy * (y + 0.5 - y0), dx, dy)
   }
+
+  /** The exact value, in floating point, at the center of pixel (`x`, `y`) of the plane through the
+    * vertices (in 1/32 pixel) with values `vs`: what the fixed-point planes approximate.
+    */
+  def exactAt(vertices: Seq[(Long, Long)], vs: Seq[Double], x: Int, y: Int): Double =
+    exactPlane(vertices, vs, x, y)._1
 
   /** A plane for test vectors (not the setup of the driver): the plane through the vertices (in
     * 1/32 pixel) with values `vs`, at the first pixel center of the scan range, each value rounded

@@ -9,10 +9,14 @@ import scala.collection.mutable.ArrayBuffer
 /** The rasterizer against [[RasterModel]].
   *
   * Milestone 1: [[RasterWalker]] against [[RasterModel.coverage]], on the twelve triangles of
-  * `m1-vectors-v0.3.csv`, which has their edges too.
+  * `m1-vectors-v0.3.csv`, which has their edges too, and [[RasterModel.setup]] and
+  * [[RasterModel.quantize]] against the same file.
   *
   * Milestone 2: [[RasterCore]] against [[RasterModel.Frame]]: depth test and depth writes, clear,
-  * swap, and the cycles each command takes.
+  * swap, the cycles each command takes, and a command taken while the last pixel before it writes.
+  *
+  * Milestone 3: Gouraud color: flat colors exactly, and gradients within one step of the exact
+  * interpolation ([[RasterModel.exactAt]]).
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   import Rasterizer.{ChannelMax, ColorFracBits, DepthFracBits, DepthMax, Height, Pixels, Width}
@@ -477,6 +481,93 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       assert(chan.exists(_ < 0) && chan.exists(_ > ChannelMax), "the shaded planes leave 0 to 255 at both ends")
       step("color planes clamped at both ends", Draw(tri, flatZ(500), shaded))
       step("wild color planes", Draw(tri, flatZ(500), wildColor))
+    }
+  }
+
+  it should "shade flat colors exactly, and gradients and negative slopes within one step of exact interpolation" in {
+    // The planes round each value to 1/65536 of a channel step. Over at most 319 steps in x and 239
+    // in y, a plane value stays within 280/65536 < 0.005 of the exact one, so its channel, the
+    // floor, lies above the exact value minus 1.005 and below it plus 0.005. It is mostly the exact
+    // value floored, and can be one more or one less when the exact value is within 0.005 of an
+    // integer
+    def precise(what: String, vertices: Seq[(Long, Long)], rgbs: Seq[Seq[Double]], s: Setup, planes: Seq[Plane]) =
+      for (k <- 0 until 3; p <- coverage(s)) {
+        val (x, y) = (p % Width, p / Width)
+        val exact  = math.min(ChannelMax.toDouble, math.max(0.0, exactAt(vertices, rgbs.map(_(k)), x, y)))
+        val got    = math.min(ChannelMax.toLong, math.max(0L, planeAt(planes(k), s, x, y) >> ColorFracBits))
+        assert(exact - got > -0.005 && exact - got < 1.005, s"$what: channel $k at ${at(p)} is $got, exactly $exact")
+      }
+
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+
+      // Flat colors side by side, over a background they all differ from: the planes step by 0,
+      // and RGB565 drops the low 3, 2 and 3 bits of R, G and B
+      val flats = Seq(
+        (0, 0, 0)       -> 0x0000,
+        (255, 255, 255) -> 0xffff,
+        (255, 0, 0)     -> 0xf800,
+        (0, 255, 0)     -> 0x07e0,
+        (0, 0, 255)     -> 0x001f,
+        (7, 3, 7)       -> 0x0000,
+        (8, 4, 8)       -> 0x0821,
+        (128, 64, 200)  -> 0x8219
+      )
+      clear(c, f, Clear(color = true, depth = true, colorValue = 0x1234))
+      val placed = for ((((r, g, b), want), k) <- flats.zipWithIndex) yield {
+        val s = setup(Seq(corner(40 * k + 2, 2), corner(40 * k + 38, 2), corner(40 * k + 2, 38)))
+          .getOrElse(fail(s"flat color $k: no triangle"))
+        draw(c, f, Draw(s, flatZ(500), flatColor(r, g, b)))
+        (s, want)
+      }
+      waitIdle(c)
+      swap(c, f)
+      compare(c, f, everyPixel, "flat colors")
+      for ((s, want) <- placed; p <- coverage(s))
+        assert(f.color(f.front)(p) == want, f"flat colors: ${at(p)} is 0x${f.color(f.front)(p)}%04x, want 0x$want%04x")
+
+      // Triangles with a color at each vertex, checked against exact interpolation and then drawn;
+      // the R, G and B planes of each triangle are returned
+      def shade(what: String, triangles: Seq[Seq[((Long, Long), Seq[Double])]]): Seq[Seq[Plane]] = {
+        clear(c, f, Clear(color = true, depth = true, colorValue = 0x1234))
+        val planes = for (t <- triangles) yield {
+          val (vertices, rgbs) = t.unzip
+          val s                = setup(vertices).getOrElse(fail(s"$what: no triangle"))
+          val rgb              = colorPlanes(vertices, rgbs, s)
+          assert(coverage(s).nonEmpty, s"$what: the triangle covers no pixel")
+          precise(what, vertices, rgbs, s, rgb)
+          draw(c, f, Draw(s, flatZ(500), rgb))
+          rgb
+        }
+        waitIdle(c)
+        swap(c, f)
+        compare(c, f, everyPixel, what)
+        planes
+      }
+      // The whole screen: two triangles that share the diagonal, red, green, blue and white corners
+      val (tl, tr, bl, br) = (corner(0, 0), corner(Width, 0), corner(0, Height), corner(Width, Height))
+      val (r, g, b, w) = (Seq(255.0, 0.0, 0.0), Seq(0.0, 255.0, 0.0), Seq(0.0, 0.0, 255.0), Seq(255.0, 255.0, 255.0))
+      shade("a gradient over the whole screen", Seq(Seq(tl -> r, tr -> g, bl -> b), Seq(tr -> g, br -> w, bl -> b)))
+      // Every channel darker to the right and downward, and a sliver from black to white across
+      // three rows, whose steps are large
+      val Seq(down, sliver) = shade(
+        "negative slopes and a sliver",
+        Seq(
+          Seq(
+            corner(20, 20)  -> Seq(250.0, 240.0, 230.0),
+            corner(200, 20) -> Seq(10.0, 5.0, 0.0),
+            corner(20, 200) -> Seq(0.0, 10.0, 20.0)
+          ),
+          Seq(
+            corner(5, 5)   -> Seq(0.0, 0.0, 0.0),
+            corner(300, 6) -> Seq(128.0, 128.0, 128.0),
+            corner(5, 8)   -> Seq(255.0, 255.0, 255.0)
+          )
+        )
+      )
+      assert(down.forall(pl => pl.stepX < 0 && pl.stepY < 0), "every channel steps down in x and in y")
+      assert(sliver.forall(_.stepY > (60L << ColorFracBits)), "the sliver steps by more than 60 a row")
     }
   }
 
