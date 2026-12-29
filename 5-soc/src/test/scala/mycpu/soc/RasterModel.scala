@@ -152,6 +152,25 @@ object RasterModel {
   /** R, G and B planes of one color over the whole triangle (255 is 255 x 65536). */
   def flatColor(r: Int, g: Int, b: Int): Seq[Plane] = Seq(r, g, b).map(c => Plane(c.toLong << ColorFracBits, 0, 0))
 
+  // ---- Milestone 4: the reciprocal ----
+
+  /** Entry `i` of the table of first guesses of [[Recip]]: 2^17 / (1 + (i + 0.5)/256), rounded. */
+  def recipSeed(i: Int): Long = math.round(131072.0 / (1 + (i + 0.5) / 256))
+
+  /** The result of [[Recip]] for `d` (0 to 2^32 - 1): (y, e), where 1/d is about y / 2^(17 + e). */
+  def recip(d: Long): (Long, Int) = {
+    var n = d
+    if (n == 0) n = 1
+    // e is the position of the top 1 bit; m has 23 fraction bits
+    val e        = 63 - java.lang.Long.numberOfLeadingZeros(n)
+    val norm     = (n << (31 - e)) & 0xffffffffL
+    val m        = norm >> 8
+    val y0       = recipSeed(((m >> 15) & 0xff).toInt)
+    val twoMinus = (1L << 41) - m * y0 // 2 - m * y0, with 40 fraction bits
+    val y        = (y0 * twoMinus) >> 40
+    (y, e)
+  }
+
   /** A triangle to draw, with its planes and its per-triangle state ([[RasterDraw]]). */
   final case class Draw(
       setup: Setup,
