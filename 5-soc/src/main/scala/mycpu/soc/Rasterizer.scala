@@ -41,6 +41,14 @@ object Rasterizer {
 
   /** Blend mode 0, opaque: the only mode that writes depth, and the only one that tests with `<`. */
   val Opaque = 0
+
+  /** The texture: 128 x 128 texels. A texel coordinate is 0 to 127 (7 bits). */
+  val TexSize      = 128
+  val TexBits      = 7
+  val Level0Texels = TexSize * TexSize // 16,384 texels
+
+  /** Fraction bits of a texel coordinate u or v. */
+  val UvFracBits = 9
 }
 
 /** One edge function: its value at the first pixel, and how much it changes per pixel to the right

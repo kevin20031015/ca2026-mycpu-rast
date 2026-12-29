@@ -11,9 +11,26 @@ package mycpu.soc
   * Milestone 3: Gouraud color, interpolated affine in screen space as in the reference: R, G and B
   * planes through the vertex colors ([[colorPlanes]]), and the exact interpolation they
   * approximate ([[exactAt]]).
+  *
+  * Milestone 4: the reciprocal of [[Recip]] ([[recip]]), perspective-correct texture coordinates
+  * from the S, T and Q planes ([[texCoord]]), the texture planes of a triangle ([[texPlanes]]), the
+  * exact coordinates they approximate ([[exactUv]]), and texturing with the nearest texel.
   */
 object RasterModel {
-  import Rasterizer.{ChannelMax, ColorFracBits, ColorPlanes, DepthFracBits, DepthMax, Height, Opaque, Pixels, Width}
+  import Rasterizer.{
+    ChannelMax,
+    ColorFracBits,
+    ColorPlanes,
+    DepthFracBits,
+    DepthMax,
+    Height,
+    Level0Texels,
+    Opaque,
+    Pixels,
+    TexBits,
+    UvFracBits,
+    Width
+  }
 
   final case class Edge(e: Long, stepX: Long, stepY: Long)
   final case class Setup(xmin: Int, ymin: Int, xmax: Int, ymax: Int, edges: Seq[Edge])
@@ -152,7 +169,7 @@ object RasterModel {
   /** R, G and B planes of one color over the whole triangle (255 is 255 x 65536). */
   def flatColor(r: Int, g: Int, b: Int): Seq[Plane] = Seq(r, g, b).map(c => Plane(c.toLong << ColorFracBits, 0, 0))
 
-  // ---- Milestone 4: the reciprocal ----
+  // ---- Milestone 4: the reciprocal and the texture ----
 
   /** Entry `i` of the table of first guesses of [[Recip]]: 2^17 / (1 + (i + 0.5)/256), rounded. */
   def recipSeed(i: Int): Long = math.round(131072.0 / (1 + (i + 0.5) / 256))
@@ -171,6 +188,87 @@ object RasterModel {
     (y, e)
   }
 
+  /** A texel coordinate, u from S or v from T: S / Q * 2^uvShift texels, with 9 fraction bits,
+    * wrapped below 128 texels (16 bits). `q` is the Q plane value.
+    */
+  def texCoord(st: Long, q: Long, uvShift: Int): Int = {
+    var d = q
+    if (d <= 0) d = 1
+    val (y, e) = recip(d)
+    val all    = ((BigInt(st) * BigInt(y)) << 23) >> (31 + e - uvShift)
+    (all & ((1 << (TexBits + UvFracBits)) - 1)).toInt
+  }
+
+  /** The texture planes of a triangle: S (s/w), T (t/w), Q (1/w), and `uvShift`. */
+  final case class TexPlanes(s: Plane, t: Plane, q: Plane, uvShift: Int)
+
+  /** Texture planes of all zeros, for a triangle without texture. */
+  val NoTex = TexPlanes(Plane(0, 0, 0), Plane(0, 0, 0), Plane(0, 0, 0), 0)
+
+  /** The smallest n with |v| < 2^n. */
+  private def bitsOf(v: Double): Int = Math.getExponent(math.abs(v)) + 1
+
+  /** Texture planes for test vectors (not the setup of the driver, but the same steps): the vertices
+    * (in 1/32 pixel), their texture coordinates `sts` in texels, and their `ws` (clip-space w).
+    *
+    * q = 1/w over the smallest 1/w of the three, so q is 1 or more. Q is q * 2^kq, and S, T are
+    * s * q * 2^ks, t * q * 2^ks, where kq and ks are the largest that keep every vertex value below
+    * 2^30, with ks at most kq. Then S / Q = s / 2^(kq - ks), and uvShift = kq - ks.
+    */
+  def texPlanes(vertices: Seq[(Long, Long)], sts: Seq[(Double, Double)], ws: Seq[Double], s: Setup): TexPlanes = {
+    val qs       = new Array[Double](3)
+    val ss       = new Array[Double](3)
+    val ts       = new Array[Double](3)
+    var smallest = 1.0 / ws(0)
+    for (i <- 0 until 3) {
+      smallest = math.min(smallest, 1.0 / ws(i))
+    }
+    var qBits  = 0
+    var stBits = -1000
+    for (i <- 0 until 3) {
+      qs(i) = (1.0 / ws(i)) / smallest
+      ss(i) = sts(i)._1 * qs(i)
+      ts(i) = sts(i)._2 * qs(i)
+      qBits = math.max(qBits, bitsOf(qs(i)))
+      if (ss(i) != 0) stBits = math.max(stBits, bitsOf(ss(i)))
+      if (ts(i) != 0) stBits = math.max(stBits, bitsOf(ts(i)))
+    }
+    val kq = 30 - qBits
+    val ks = math.min(kq, 30 - stBits)
+    require(ks >= 0 && kq - ks <= 31, s"texture coordinates $sts too large")
+    TexPlanes(
+      planeThrough(vertices, ss.toSeq, s, ks),
+      planeThrough(vertices, ts.toSeq, s, ks),
+      planeThrough(vertices, qs.toSeq, s, kq),
+      kq - ks
+    )
+  }
+
+  /** The exact texel coordinates (u, v), perspective-correct, at the center of pixel (`x`, `y`):
+    * s/w and 1/w are interpolated in the screen, and u = (s/w) / (1/w).
+    */
+  def exactUv(
+      vertices: Seq[(Long, Long)],
+      sts: Seq[(Double, Double)],
+      ws: Seq[Double],
+      x: Int,
+      y: Int
+  ): (Double, Double) = {
+    val sw = new Array[Double](3)
+    val tw = new Array[Double](3)
+    val iw = new Array[Double](3)
+    for (i <- 0 until 3) {
+      sw(i) = sts(i)._1 / ws(i)
+      tw(i) = sts(i)._2 / ws(i)
+      iw(i) = 1.0 / ws(i)
+    }
+    val q = exactAt(vertices, iw.toSeq, x, y)
+    (exactAt(vertices, sw.toSeq, x, y) / q, exactAt(vertices, tw.toSeq, x, y) / q)
+  }
+
+  /** Texturing: a texel channel times a Gouraud channel, over 255, rounded down. */
+  def modulate(texel: Int, color: Int): Int = texel * color / 255
+
   /** A triangle to draw, with its planes and its per-triangle state ([[RasterDraw]]). */
   final case class Draw(
       setup: Setup,
@@ -178,22 +276,42 @@ object RasterModel {
       color: Seq[Plane],
       mode: Int = Opaque,
       zTest: Boolean = true,
-      zWrite: Boolean = true
+      zWrite: Boolean = true,
+      tex: TexPlanes = NoTex,
+      texture: Boolean = false
   )
 
   /** A clear ([[RasterClear]]). */
   final case class Clear(color: Boolean, depth: Boolean, colorValue: Int = 0, depthValue: Int = DepthMax)
 
   /** The buffers of [[RasterCore]]: two color buffers, of which `front` is shown, one depth buffer,
-    * and the count of swaps. A buffer that the hardware has not cleared holds unknown words; the
-    * model starts them at 0, so compare only what a clear has written.
+    * the texture (128 rows of 128 texels, each 0xRRGGBB) and the count of swaps. A
+    * buffer that the hardware has not cleared holds unknown words; the model starts them at 0, so
+    * compare only what a clear has written, and draw with texels that have been written.
     */
   final class Frame {
     val color      = Array.fill(2, Pixels)(0)
     val depth      = Array.fill(Pixels)(0)
+    val texture    = Array.fill(Level0Texels)(0)
     var front      = 0
     var frameCount = 0L
     def back: Int  = 1 - front
+
+    /** The RGB565 color of the pixel (x, y) of `d`. */
+    def colorAt(d: Draw, x: Int, y: Int): Int = {
+      if (!d.texture) return colorOf(d.color.map(planeAt(_, d.setup, x, y)))
+      val r   = clampOf(planeAt(d.color(0), d.setup, x, y), ColorFracBits, ChannelMax)
+      val g   = clampOf(planeAt(d.color(1), d.setup, x, y), ColorFracBits, ChannelMax)
+      val b   = clampOf(planeAt(d.color(2), d.setup, x, y), ColorFracBits, ChannelMax)
+      val q   = planeAt(d.tex.q, d.setup, x, y)
+      val u   = texCoord(planeAt(d.tex.s, d.setup, x, y), q, d.tex.uvShift)
+      val v   = texCoord(planeAt(d.tex.t, d.setup, x, y), q, d.tex.uvShift)
+      val tex = texture((v >> UvFracBits) * 128 + (u >> UvFracBits))
+      val tr  = modulate((tex >> 16) & 0xff, r)
+      val tg  = modulate((tex >> 8) & 0xff, g)
+      val tb  = modulate(tex & 0xff, b)
+      (tr >> 3) << 11 | (tg >> 2) << 5 | (tb >> 3)
+    }
 
     def draw(d: Draw): Unit =
       for (p <- coverage(d.setup)) {
@@ -201,10 +319,14 @@ object RasterModel {
         val z      = depthOf(planeAt(d.z, d.setup, x, y))
         val pass   = !d.zTest || (if (d.mode == Opaque) z < depth(p) else z <= depth(p))
         if (pass) {
-          color(back)(p) = colorOf(d.color.map(planeAt(_, d.setup, x, y)))
+          color(back)(p) = colorAt(d, x, y)
           if (d.zWrite && d.mode == Opaque) depth(p) = z
         }
       }
+
+    /** A texel write. Only the indices 0 to 16,383 are stored; a larger one is ignored. */
+    def texel(index: Int, rgb: Int): Unit =
+      if (index < Level0Texels) texture(index) = rgb
 
     def clear(c: Clear): Unit = {
       if (c.color) java.util.Arrays.fill(color(back), c.colorValue)
