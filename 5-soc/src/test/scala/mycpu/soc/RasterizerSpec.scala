@@ -13,19 +13,34 @@ import scala.collection.mutable.ArrayBuffer
   * [[RasterModel.quantize]] against the same file.
   *
   * Milestone 2: [[RasterCore]] against [[RasterModel.Frame]]: depth test and depth writes, clear,
-  * swap, the cycles each command takes, and a command taken while the last pixel before it writes.
+  * swap, the cycles each command takes, and a triangle taken while pixels before it are on their way.
   *
   * Milestone 3: Gouraud color: flat colors exactly, and gradients within one step of the exact
   * interpolation ([[RasterModel.exactAt]]).
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
-  import Rasterizer.{ChannelMax, ColorFracBits, DepthFracBits, DepthMax, Height, Pixels, Width}
+  import Rasterizer.{
+    ChannelMax,
+    ColorFracBits,
+    DepthFracBits,
+    DepthMax,
+    Height,
+    Level0Texels,
+    Pixels,
+    TexSize,
+    UvFracBits,
+    Width,
+    WriteDelay
+  }
   import RasterModel._
 
   private val vectors = loadVectors("/rast/m1-vectors-v0.3.csv")
 
   private def setupOf(id: Int): Setup =
     vectors.find(_.id == id).flatMap(_.setup).getOrElse(fail(s"no valid vector $id"))
+
+  private def verticesOf(id: Int): Seq[(Long, Long)] =
+    vectors.find(_.id == id).map(_.vertices).getOrElse(fail(s"no vector $id"))
 
   private def pixel(x: Int, y: Int): Int = y * Width + x
 
@@ -43,6 +58,14 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       Plane(0x1000000L, -0x3333L, 0x12345678L)
     )
 
+  private val wildTex =
+    TexPlanes(
+      Plane(0x12345678L, -0x00abcdefL, 0x7fffffffL),
+      Plane(-0x80000000L, 0x00010000L, -0x01000000L),
+      Plane(0x40000000L, 0x0fffffffL, 0x0ccccccdL),
+      0
+    )
+
   private val (red, green, blue, white) =
     (flatColor(255, 0, 0), flatColor(0, 255, 0), flatColor(0, 0, 255), flatColor(255, 255, 255))
 
@@ -52,7 +75,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     b.stepY.poke(p.stepY.S(Rasterizer.PlaneBits.W))
   }
 
-  private def pokeSetup(b: RasterSetup, s: Setup, z: Plane, color: Seq[Plane]): Unit = {
+  private def pokeSetup(b: RasterSetup, s: Setup, z: Plane, color: Seq[Plane], tex: TexPlanes): Unit = {
     b.xmin.poke(s.xmin.U)
     b.ymin.poke(s.ymin.U)
     b.xmax.poke(s.xmax.U)
@@ -64,6 +87,9 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     }
     pokePlane(b.z, z)
     for ((p, k) <- color.zipWithIndex) pokePlane(b.color(k), p)
+    pokePlane(b.s, tex.s)
+    pokePlane(b.t, tex.t)
+    pokePlane(b.q, tex.q)
   }
 
   // ---- RasterWalker ----
@@ -86,7 +112,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     * so far.
     */
   private def scan(c: RasterWalker, s: Setup, ready: (Int, Boolean) => Boolean): Scan = {
-    pokeSetup(c.io.setup.bits, s, wild, wildColor)
+    pokeSetup(c.io.setup.bits, s, wild, wildColor, wildTex)
     c.io.setup.valid.poke(true.B)
     assert(c.io.setup.ready.peek().litToBoolean, "an idle walker takes a setup")
     c.clock.step()
@@ -105,8 +131,9 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       for (h <- held)
         assert(valid && p == h, s"cycle $cycles: the waiting fragment ${at(h)} was dropped or changed")
       if (valid) {
-        val got  = (c.io.frag.bits.z +: c.io.frag.bits.color).map(_.peek().litValue.toLong)
-        val want = (wild +: wildColor).map(planeAt(_, s, x, y))
+        val bits = c.io.frag.bits
+        val got  = (Seq(bits.z) ++ bits.color ++ Seq(bits.s, bits.t, bits.q)).map(_.peek().litValue.toLong)
+        val want = (Seq(wild) ++ wildColor ++ Seq(wildTex.s, wildTex.t, wildTex.q)).map(planeAt(_, s, x, y))
         assert(got == want, s"cycle $cycles: the plane values at ${at(p)} are $got, want $want")
       }
       val r = ready(frags.size, valid)
@@ -228,12 +255,25 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     c.reset.poke(false.B)
   }
 
-  /** Hands a command to the core, and checks that the core takes the next one exactly `cycles`
-    * cycles after the handshake.
+  /** Steps until the core takes the command on `cmd` (a Clear, a Swap or a Texel waits for the
+    * pixels before it), and gives the cycles it waited.
+    */
+  private def waitReady(c: RasterCore): Int = {
+    var n = 0
+    while (!c.io.cmd.ready.peek().litToBoolean) {
+      c.clock.step()
+      n += 1
+      assert(n <= WriteDelay + 1, "the core does not take the command")
+    }
+    n
+  }
+
+  /** Hands a command to the core when it takes it, and checks that the core takes the next command
+    * of the same kind exactly `cycles` cycles after the handshake.
     */
   private def issue(c: RasterCore, cycles: Int)(fill: RasterCommand => Unit): Unit = {
-    assert(c.io.cmd.ready.peek().litToBoolean, "the core takes a command")
     fill(c.io.cmd.bits)
+    waitReady(c)
     c.io.cmd.valid.poke(true.B)
     c.clock.step()
     c.io.cmd.valid.poke(false.B)
@@ -251,9 +291,21 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       b.draw.mode.poke(d.mode.U)
       b.draw.zTest.poke(d.zTest.B)
       b.draw.zWrite.poke(d.zWrite.B)
-      pokeSetup(b.draw.setup, d.setup, d.z, d.color)
+      b.draw.texture.poke(d.texture.B)
+      b.draw.uvShift.poke(d.tex.uvShift.U)
+      pokeSetup(b.draw.setup, d.setup, d.z, d.color, d.tex)
     }
     f.draw(d)
+  }
+
+  /** Writes one texel: it takes one cycle. */
+  private def upload(c: RasterCore, f: Frame, index: Int, rgb: Int): Unit = {
+    issue(c, 1) { b =>
+      b.op.poke(RasterOp.Texel)
+      b.texel.index.poke(index.U)
+      b.texel.rgb.poke(rgb.U)
+    }
+    f.texel(index, rgb)
   }
 
   private def clear(c: RasterCore, f: Frame, cl: Clear): Unit = {
@@ -271,8 +323,8 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   private def swap(c: RasterCore, f: Frame, wait: Int = 20): Unit = {
     val count = c.io.frameCount.peek().litValue
     assert(count == f.frameCount, "the frame count before the swap")
-    assert(c.io.cmd.ready.peek().litToBoolean, "the core takes a swap")
     c.io.cmd.bits.op.poke(RasterOp.Swap)
+    waitReady(c)
     c.io.cmd.valid.poke(true.B)
     c.clock.step()
     c.io.cmd.valid.poke(false.B)
@@ -384,7 +436,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     }
   }
 
-  it should "take the next command in the cycle the last pixel of a triangle writes, and keep that write" in {
+  it should "take the next triangle while the pixels before it are on their way, and make the other commands wait for them" in {
     simulate(new RasterCore) { c =>
       init(c)
       val f    = new Frame
@@ -394,29 +446,51 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       assert(coverage(next).head == pixel(49, 49) && (next.xmin, next.ymin) == (49, 49), "(49,49) starts the other")
       val region = (around(tri) ++ around(next) :+ pixel(0, 0)).distinct
 
-      // Draws a triangle; the core can take the next command while its last pixel still writes
+      // Draws a triangle; the walker is free while its last pixel is still on its way
       def drawTail(d: Draw): Unit = {
         draw(c, f, d)
-        assert(c.io.busy.peek().litToBoolean, "the last pixel writes in the cycle the next command can be taken")
+        assert(c.io.busy.peek().litToBoolean, "the last pixel is on its way when the walker is free")
       }
 
-      // A clear of the depth alone at once: the last pixel keeps its color
+      // Checks that a command of kind `op` waits `cycles` cycles before the core takes it
+      def waits(op: RasterOp.Type, cycles: Int, what: String): Unit = {
+        c.io.cmd.bits.op.poke(op)
+        val n = waitReady(c)
+        assert(n == cycles, s"$what waits $n cycles, want $cycles")
+      }
+
+      // A clear of the depth alone waits until the last pixel is written: that pixel keeps its color
       clear(c, f, Clear(color = true, depth = true))
       drawTail(Draw(tri, flatZ(1000), red))
+      waits(RasterOp.Clear, WriteDelay, "a clear after the last pixel")
       clear(c, f, Clear(color = false, depth = true, depthValue = 0x8000))
       swap(c, f)
       compare(c, f, region, "a clear right after the last pixel")
 
-      // A swap at once, with the vertical blank in the next cycle: the last pixel is shown
+      // A swap waits too, and then the vertical blank comes in the next cycle: the last pixel is shown
       clear(c, f, Clear(color = true, depth = true))
       drawTail(Draw(tri, flatZ(1000), green))
+      waits(RasterOp.Swap, WriteDelay, "a swap after the last pixel")
       swap(c, f, wait = 0)
       compare(c, f, region, "a swap right after the last pixel")
 
-      // A triangle at once that starts on the last pixel, at the same depth: it reads the depth
-      // just written, so, opaque, it fails there
+      // A texel write waits too: the triangle before it keeps the old texel
+      val texelAt = 5 * TexSize + 5 // row 5, column 5
+      val onTexel = texPlanes(verticesOf(2), Seq.fill(3)((5.5, 5.5)), Seq.fill(3)(1.0), tri)
+      clear(c, f, Clear(color = true, depth = true))
+      upload(c, f, texelAt, 0xff0000)
+      drawTail(Draw(tri, flatZ(1000), white, tex = onTexel, texture = true))
+      waits(RasterOp.Texel, WriteDelay, "a texel write after the last pixel")
+      upload(c, f, texelAt, 0x0000ff)
+      swap(c, f)
+      compare(c, f, region, "a texel write right after a textured triangle")
+      assert(f.color(f.front)(pixel(49, 49)) == 0xf800, "(49,49) has the old texel, red")
+
+      // A triangle that starts on the last pixel is taken at once, at the same depth: it reads the
+      // depth just written, so, opaque, it fails there
       clear(c, f, Clear(color = true, depth = true))
       drawTail(Draw(tri, flatZ(1000), red))
+      waits(RasterOp.Draw, 0, "a triangle after the last pixel")
       draw(c, f, Draw(next, flatZ(1000), blue))
       waitIdle(c)
       swap(c, f)
@@ -571,6 +645,50 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     }
   }
 
+  // ---- Milestone 4: texturing ----
+
+  /** The texel at column `x`, row `y` of the coordinate texture. Its RGB565 is x << 9 | y << 2, so
+    * with a white Gouraud color each pixel shows which texel it took: [[texelOf]].
+    */
+  private def coordTexel(x: Int, y: Int): Int = {
+    val r = (x >> 2) << 3
+    val g = (((x & 3) << 4) | (y >> 3)) << 2
+    val b = (y & 7) << 5
+    (r << 16) | (g << 8) | b
+  }
+
+  /** The (column, row) of the coordinate texture that an RGB565 pixel shows. */
+  private def texelOf(color: Int): (Int, Int) = (color >> 9, (color >> 2) & 127)
+
+  /** Writes the coordinate texture, all 16,384 texels. */
+  private def uploadCoordTexture(c: RasterCore, f: Frame): Unit =
+    for (y <- 0 until TexSize) {
+      for (x <- 0 until TexSize) {
+        upload(c, f, y * TexSize + x, coordTexel(x, y))
+      }
+    }
+
+  /** `a` wrapped to 0 to 127, as GL_REPEAT does with a texel coordinate. */
+  private def wrap(a: Int): Int = Math.floorMod(a, TexSize)
+
+  /** How far `a` is from the nearest whole number. */
+  private def fromWhole(a: Double): Double = math.abs(a - math.rint(a))
+
+  /** A textured triangle with a white Gouraud color, from the vertices in whole pixels, their texel
+    * coordinates and their w; and its vertices in 1/32 pixel.
+    */
+  private def texturedTriangle(
+      corners: Seq[(Int, Int)],
+      sts: Seq[(Double, Double)],
+      ws: Seq[Double]
+  ): (Draw, Seq[(Long, Long)]) = {
+    val vertices = corners.map { case (x, y) => corner(x, y) }
+    val s        = setup(vertices).getOrElse(fail(s"no triangle at $corners"))
+    (Draw(s, flatZ(500), white, tex = texPlanes(vertices, sts, ws, s), texture = true), vertices)
+  }
+
+  behavior of "RasterCore texturing (milestone 4)"
+
   it should "match the model on 1,000 random triangles, seed 1" in {
     val rng                      = new scala.util.Random(1)
     def triangle(): Option[Draw] = {
@@ -578,19 +696,37 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       val vertices = Seq.fill(3)((quantize(cx + rng.between(-48.0, 48.0)), quantize(cy + rng.between(-48.0, 48.0))))
       val zs       = Seq.fill(3)(rng.between(0.0, DepthMax.toDouble))
       val rgbs     = Seq.fill(3)(Seq.fill(3)(rng.between(0.0, ChannelMax + 1.0)))
+      val sts      = Seq.fill(3)((rng.between(-300.0, 300.0), rng.between(-300.0, 300.0)))
+      val ws       = Seq.fill(3)(rng.between(1.0, 20.0))
       def chance(p: Double) = rng.nextDouble() < p
       def anyPlane()        = Plane(rng.nextInt().toLong, rng.nextInt().toLong, rng.nextInt().toLong)
       setup(vertices).map { s =>
         val z     = if (chance(0.8)) zPlane(vertices, zs, s) else anyPlane()
         val color = if (chance(0.8)) colorPlanes(vertices, rgbs, s) else Seq.fill(3)(anyPlane())
-        Draw(s, z, color, mode = rng.nextInt(4), zTest = chance(0.9), zWrite = chance(0.9))
+        val tex   =
+          if (chance(0.8)) texPlanes(vertices, sts, ws, s)
+          else TexPlanes(anyPlane(), anyPlane(), anyPlane(), rng.nextInt(32))
+        Draw(
+          s,
+          z,
+          color,
+          mode = rng.nextInt(4),
+          zTest = chance(0.9),
+          zWrite = chance(0.9),
+          tex = tex,
+          texture = chance(0.5)
+        )
       }
     }
-    val draws = Iterator.continually(triangle()).flatten.take(1000).toSeq
+    val draws  = Iterator.continually(triangle()).flatten.take(1000).toSeq
+    val texels = Seq.fill(Level0Texels)(rng.nextInt(1 << 24))
 
     simulate(new RasterCore) { c =>
       init(c)
       val f = new Frame
+      for (i <- 0 until Level0Texels) {
+        upload(c, f, i, texels(i))
+      }
       // Both color buffers cleared, then ten frames of 100 triangles, each compared: a frame draws
       // over the buffer shown two swaps before, and over the depth of every frame before
       clear(c, f, Clear(color = true, depth = true, colorValue = 0x0000, depthValue = DepthMax))
