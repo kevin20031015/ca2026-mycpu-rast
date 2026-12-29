@@ -571,7 +571,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     }
   }
 
-  it should "match the model on 300 random triangles, seed 1" in {
+  it should "match the model on 1,000 random triangles, seed 1" in {
     val rng                      = new scala.util.Random(1)
     def triangle(): Option[Draw] = {
       val (cx, cy) = (rng.between(-40.0, Width + 40.0), rng.between(-40.0, Height + 40.0))
@@ -586,12 +586,12 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
         Draw(s, z, color, mode = rng.nextInt(4), zTest = chance(0.9), zWrite = chance(0.9))
       }
     }
-    val draws = Iterator.continually(triangle()).flatten.take(300).toSeq
+    val draws = Iterator.continually(triangle()).flatten.take(1000).toSeq
 
     simulate(new RasterCore) { c =>
       init(c)
       val f = new Frame
-      // Both color buffers cleared, then three frames of 100 triangles, each compared: a frame draws
+      // Both color buffers cleared, then ten frames of 100 triangles, each compared: a frame draws
       // over the buffer shown two swaps before, and over the depth of every frame before
       clear(c, f, Clear(color = true, depth = true, colorValue = 0x0000, depthValue = DepthMax))
       swap(c, f)

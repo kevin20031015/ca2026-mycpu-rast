@@ -65,3 +65,33 @@ Result: 7 of 7 passed (2 min 24 s).
 
 Directed cases: depth ties in each blend mode, depth test and depth writes on and off, clamping,
 clear, and swap.
+
+## Milestone 3: Gouraud color
+
+R, G and B planes, floored, clamped to 0 to 255 and packed as RGB565 (the hardware of milestone 2).
+Also the model's setup against the vector file, and a command taken in the cycle of a triangle's
+last pixel.
+
+```
+sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RasterizerSpec"
+```
+
+Result: 10 of 10 passed (3 min 51 s).
+
+```
+[info] - should give shared edges to exactly one of the two triangles
+[info] - should come out of the setup of the model, which skips the degenerate and off-screen triangles
+[info] - should cover the pixels of the model in scan order, one pixel per cycle
+[info] - should hold a fragment that is not taken, and lose or repeat none
+[info] - should clear the back buffer, show it only after a swap and a vertical blank, and count frames
+[info] - should keep the nearer pixel whatever the order of drawing
+[info] - should take the next command in the cycle the last pixel of a triangle writes, and keep that write
+[info] - should follow the depth rule of each mode on ties, write depth only when allowed, and clamp colors
+[info] - should shade flat colors exactly, and gradients and negative slopes within one step of exact interpolation
+[info] - should match the model on 1,000 random triangles, seed 1
+[info]   + 1000 triangles, 508470 covered pixels
+[info] Tests: succeeded 10, failed 0, canceled 0, ignored 0, pending 0
+```
+
+Directed cases: flat colors, gradients, negative slopes, a sliver, and degenerate and off-screen
+triangles (IDs 6, 7 and 12).
