@@ -733,6 +733,73 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     }
   }
 
+  it should "take the texel of the exact perspective-correct coordinates, away from texel edges" in {
+    // A floor seen at a slant, in two triangles: the near edge at the bottom (w = 1), the far edge
+    // higher up (w = 6), and 4 x 4 repeats of the texture
+    val corners = Seq((10, 230), (310, 230), (250, 40), (70, 40))
+    val sts     = Seq((0.0, 0.0), (512.0, 0.0), (512.0, 512.0), (0.0, 512.0))
+    val ws      = Seq(1.0, 1.0, 6.0, 6.0)
+    val halves  = Seq(Seq(0, 1, 2), Seq(0, 2, 3))
+
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      uploadCoordTexture(c, f)
+      clear(c, f, Clear(color = true, depth = true))
+      val draws = ArrayBuffer[Draw]()
+      for (h <- halves) {
+        val (d, _) = texturedTriangle(h.map(corners(_)), h.map(sts(_)), h.map(ws(_)))
+        draw(c, f, d)
+        draws += d
+      }
+      swap(c, f)
+      compare(c, f, everyPixel, "a floor in perspective")
+
+      var covered       = 0
+      var checked       = 0
+      var affineDiffers = 0
+      var worst         = 0.0
+      for (k <- 0 until 2) {
+        val d        = draws(k)
+        val vertices = halves(k).map(i => corner(corners(i)._1, corners(i)._2))
+        val hst      = halves(k).map(sts(_))
+        val hw       = halves(k).map(ws(_))
+        for (p <- coverage(d.setup)) {
+          val x      = p % Width
+          val y      = p / Width
+          val (u, v) = exactUv(vertices, hst, hw, x, y)
+          covered += 1
+
+          // The coordinates of the model, which are those of the hardware, against the exact ones
+          val q   = planeAt(d.tex.q, d.setup, x, y)
+          val uHw = texCoord(planeAt(d.tex.s, d.setup, x, y), q, d.tex.uvShift) / 512.0
+          val vHw = texCoord(planeAt(d.tex.t, d.setup, x, y), q, d.tex.uvShift) / 512.0
+          worst = math.max(worst, math.abs(Math.IEEEremainder(uHw - u, TexSize)))
+          worst = math.max(worst, math.abs(Math.IEEEremainder(vHw - v, TexSize)))
+
+          // Interpolating s straight across the screen would take another texel here
+          val uAffine = exactAt(vertices, hst.map(_._1), x, y)
+          if (math.floor(uAffine) != math.floor(u)) affineDiffers += 1
+
+          // Away from texel edges, the texel to take is certain
+          if (fromWhole(u) > 1.0 / 32 && fromWhole(v) > 1.0 / 32) {
+            checked += 1
+            val want = (wrap(math.floor(u).toInt), wrap(math.floor(v).toInt))
+            val got  = texelOf(f.color(f.front)(p))
+            assert(got == want, s"${at(p)} took the texel $got, exactly ($u, $v)")
+          }
+        }
+      }
+      assert(worst < 1.0 / 32, s"the coordinates are up to $worst texels from the exact ones")
+      assert(checked > covered * 3 / 4, s"only $checked of $covered pixels are away from texel edges")
+      assert(affineDiffers > covered / 4, s"straight interpolation differs at only $affineDiffers of $covered pixels")
+      info(
+        f"$covered pixels, $checked away from texel edges; coordinates within $worst%.4f texels of exact; " +
+          s"straight interpolation would take another column at $affineDiffers"
+      )
+    }
+  }
+
   it should "match the model on 1,000 random triangles, seed 1" in {
     val rng                      = new scala.util.Random(1)
     def triangle(): Option[Draw] = {
