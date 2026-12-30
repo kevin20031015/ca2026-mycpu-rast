@@ -6,7 +6,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 
 import scala.collection.mutable.ArrayBuffer
 
-/** The rasterizer against [[RasterModel]].
+/** The rasterizer against [[RasterModel]], on the triangles of [[RasterCases]].
   *
   * Milestone 1: [[RasterWalker]] against [[RasterModel.coverage]], on the twelve triangles of
   * `m1-vectors-v0.3.csv`, which has their edges too, and [[RasterModel.setup]] and
@@ -16,11 +16,11 @@ import scala.collection.mutable.ArrayBuffer
   * swap, the cycles each command takes, and a triangle taken while pixels before it are on their way.
   *
   * Milestone 3: Gouraud color: flat colors exactly, and gradients within one step of the exact
-  * interpolation ([[RasterModel.exactAt]]).
+  * interpolation ([[RasterOracle.at]]).
   *
   * Milestone 4: perspective-correct texturing with the nearest texel: the texel each pixel takes,
-  * against the exact coordinates ([[RasterModel.exactUv]]), texture wrapping, the texel times the
-  * Gouraud color, and the order of texel writes and triangles.
+  * against the exact coordinates ([[RasterOracle.at]]), texture wrapping, the texel times the Gouraud
+  * color, and the order of texel writes and triangles.
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   import Rasterizer.{
@@ -37,21 +37,19 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     WriteDelay
   }
   import RasterModel._
+  import RasterCases.{corner, flat, Triangle}
 
   private val vectors = loadVectors("/rast/m1-vectors-v0.3.csv")
 
   private def setupOf(id: Int): Setup =
     vectors.find(_.id == id).flatMap(_.setup).getOrElse(fail(s"no valid vector $id"))
 
-  private def verticesOf(id: Int): Seq[(Long, Long)] =
-    vectors.find(_.id == id).map(_.vertices).getOrElse(fail(s"no vector $id"))
+  /** The setup of a triangle that is not skipped. */
+  private def ready(t: Triangle): Draw = drawOf(t).getOrElse(fail(s"no scan range for $t"))
 
   private def pixel(x: Int, y: Int): Int = y * Width + x
 
   private def at(p: Int): String = s"(${p % Width},${p / Width})"
-
-  /** The point (x, y) in whole pixels, as a vertex in 1/32 pixel. */
-  private def corner(x: Int, y: Int): (Long, Long) = (x * 32L, y * 32L)
 
   /** Planes whose values wrap around and leave the depth and channel ranges, to test the stepping. */
   private val wild      = Plane(0x7fff0000L, 0x01234567L, -0x0fedcba9L)
@@ -70,8 +68,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       0
     )
 
-  private val (red, green, blue, white) =
-    (flatColor(255, 0, 0), flatColor(0, 255, 0), flatColor(0, 0, 255), flatColor(255, 255, 255))
+  import RasterCases.{Blue, Green, LowerRight, Red, UpperLeft, White}
 
   private def pokePlane(b: RasterPlane, p: Plane): Unit = {
     b.start.poke(p.start.S(Rasterizer.PlaneBits.W))
@@ -415,8 +412,8 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     simulate(new RasterCore) { c =>
       init(c)
       val f    = new Frame
-      val near = Draw(setupOf(1), flatZ(1000), color = red)     // the 40 x 40 square, upper left half
-      val far  = Draw(setupOf(10), flatZ(50000), color = green) // the upper left half of the frame
+      val near = ready(RasterCases.Near)
+      val far  = ready(RasterCases.Far)
       for ((order, k) <- Seq(Seq(near, far), Seq(far, near)).zipWithIndex) {
         clear(c, f, Clear(color = true, depth = true))
         order.foreach(draw(c, f, _))
@@ -428,13 +425,11 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       // An empty scan range takes one cycle and writes nothing. So does a sliver between the pixel
       // centers, whose scan range is not empty, in one cycle per pixel of the range
       clear(c, f, Clear(color = true, depth = true))
-      draw(c, f, Draw(Setup(5, 5, 4, 5, setupOf(1).edges), flatZ(0), color = white))
-      draw(c, f, Draw(Setup(5, 6, 5, 5, setupOf(1).edges), flatZ(0), color = white))
-      val sliver =
-        setup(Seq((20.0, 20.5), (23.0, 23.5), (20.1, 20.5)).map { case (x, y) => (quantize(x), quantize(y)) })
-          .getOrElse(fail("the sliver has no scan range"))
-      assert(area(sliver) > 0 && coverage(sliver).isEmpty, "the sliver covers no pixel of its scan range")
-      draw(c, f, Draw(sliver, flatZ(0), color = white))
+      draw(c, f, near.copy(setup = near.setup.copy(xmin = 5, ymin = 5, xmax = 4, ymax = 5)))
+      draw(c, f, near.copy(setup = near.setup.copy(xmin = 5, ymin = 6, xmax = 5, ymax = 5)))
+      val sliver = ready(RasterCases.Sliver)
+      assert(area(sliver.setup) > 0 && coverage(sliver.setup).isEmpty, "the sliver covers no pixel of its scan range")
+      draw(c, f, sliver)
       swap(c, f)
       compare(c, f, everyPixel, "after empty scan ranges and a sliver")
     }
@@ -443,12 +438,18 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   it should "take the next triangle while the pixels before it are on their way, and make the other commands wait for them" in {
     simulate(new RasterCore) { c =>
       init(c)
-      val f    = new Frame
-      val tri  = setupOf(2) // the lower right half of the square, whose last pixel, (49,49), is covered
-      val next = setup(Seq(corner(49, 49), corner(60, 49), corner(49, 60))).getOrElse(fail("no triangle"))
-      assert(coverage(tri).last == pixel(49, 49) && (tri.xmax, tri.ymax) == (49, 49), "(49,49) ends the scan of ID 2")
-      assert(coverage(next).head == pixel(49, 49) && (next.xmin, next.ymin) == (49, 49), "(49,49) starts the other")
-      val region = (around(tri) ++ around(next) :+ pixel(0, 0)).distinct
+      val f = new Frame
+
+      // The lower right half of the square, whose last pixel, (49,49), is covered; and a triangle
+      // that starts at that pixel
+      def square(color: Seq[Double]): Draw = ready(flat(LowerRight, 1000, color))
+      val tri                              = square(Red).setup
+      val next                             = ready(flat(RasterCases.FromLastPixel, 1000, Blue))
+      assert(coverage(tri).last == pixel(49, 49), "(49,49) ends the scan of the square")
+      assert((tri.xmax, tri.ymax) == (49, 49), "(49,49) is the end of its scan range")
+      assert(coverage(next.setup).head == pixel(49, 49), "(49,49) starts the other")
+      assert((next.setup.xmin, next.setup.ymin) == (49, 49), "(49,49) is the start of its scan range")
+      val region = (around(tri) ++ around(next.setup) :+ pixel(0, 0)).distinct
 
       // Draws a triangle; the walker is free while its last pixel is still on its way
       def drawTail(d: Draw): Unit = {
@@ -465,7 +466,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
 
       // A clear of the depth alone waits until the last pixel is written: that pixel keeps its color
       clear(c, f, Clear(color = true, depth = true))
-      drawTail(Draw(tri, flatZ(1000), red))
+      drawTail(square(Red))
       waits(RasterOp.Clear, WriteDelay, "a clear after the last pixel")
       clear(c, f, Clear(color = false, depth = true, depthValue = 0x8000))
       swap(c, f)
@@ -473,17 +474,17 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
 
       // A swap waits too, and then the vertical blank comes in the next cycle: the last pixel is shown
       clear(c, f, Clear(color = true, depth = true))
-      drawTail(Draw(tri, flatZ(1000), green))
+      drawTail(square(Green))
       waits(RasterOp.Swap, WriteDelay, "a swap after the last pixel")
       swap(c, f, wait = 0)
       compare(c, f, region, "a swap right after the last pixel")
 
       // A texel write waits too: the triangle before it keeps the old texel
       val texelAt = 5 * TexSize + 5 // row 5, column 5
-      val onTexel = texPlanes(verticesOf(2), Seq.fill(3)((5.5, 5.5)), Seq.fill(3)(1.0), tri)
+      val onTexel = flat(LowerRight, 1000, White).copy(texels = Seq.fill(3)((5.5, 5.5)), texture = true)
       clear(c, f, Clear(color = true, depth = true))
       upload(c, f, texelAt, 0xff0000)
-      drawTail(Draw(tri, flatZ(1000), white, tex = onTexel, texture = true))
+      drawTail(ready(onTexel))
       waits(RasterOp.Texel, WriteDelay, "a texel write after the last pixel")
       upload(c, f, texelAt, 0x0000ff)
       swap(c, f)
@@ -493,72 +494,65 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       // A triangle that starts on the last pixel is taken at once, at the same depth: it reads the
       // depth just written, so, opaque, it fails there
       clear(c, f, Clear(color = true, depth = true))
-      drawTail(Draw(tri, flatZ(1000), red))
+      drawTail(square(Red))
       waits(RasterOp.Draw, 0, "a triangle after the last pixel")
-      draw(c, f, Draw(next, flatZ(1000), blue))
+      draw(c, f, next)
       waitIdle(c)
       swap(c, f)
       compare(c, f, region, "a triangle that starts on the last pixel")
-      assert(f.color(f.front)(pixel(49, 49)) == 0xf800, "(49,49) keeps the color of ID 2")
+      assert(f.color(f.front)(pixel(49, 49)) == 0xf800, "(49,49) keeps the color of the square")
 
       // A triangle at once in another mode, with the test and depth writes off: the last pixel
       // writes its depth by the state of its own triangle
       clear(c, f, Clear(color = true, depth = true))
-      drawTail(Draw(tri, flatZ(1000), red))
-      draw(c, f, Draw(setupOf(5), flatZ(0), white, mode = 2, zTest = false, zWrite = false))
+      drawTail(square(Red))
+      draw(c, f, Draw(setupOf(5), flatZ(0), flatColor(255, 255, 255), mode = 2, zTest = false, zWrite = false))
       waitIdle(c)
       swap(c, f)
       compare(c, f, region, "a triangle in another mode right after the last pixel")
-      assert(f.depth(pixel(49, 49)) == 1000, "(49,49) has the depth of ID 2")
+      assert(f.depth(pixel(49, 49)) == 1000, "(49,49) has the depth of the square")
     }
   }
 
   it should "follow the depth rule of each mode on ties, write depth only when allowed, and clamp colors" in {
     simulate(new RasterCore) { c =>
       init(c)
-      val f                                      = new Frame
-      val tri                                    = setupOf(1)
-      def step(what: String, draws: Draw*): Unit = {
+      val f   = new Frame
+      val tri = ready(flat(UpperLeft, 0, Red)).setup
+
+      def square(depth: Int, color: Seq[Double]): Draw = ready(flat(UpperLeft, depth, color))
+      def step(what: String, draws: Draw*): Unit       = {
         clear(c, f, Clear(color = true, depth = true))
         draws.foreach(draw(c, f, _))
         waitIdle(c)
         swap(c, f)
         compare(c, f, around(tri), what)
       }
-      val base = Draw(tri, flatZ(1000), color = blue)
+      val base = square(1000, Blue)
       for (mode <- 0 to 3) {
         // The same depth again: opaque fails (<), the others pass (<=)
-        step(s"a tie in mode $mode", base, Draw(tri, flatZ(1000), color = red, mode = mode))
+        step(s"a tie in mode $mode", base, square(1000, Red).copy(mode = mode))
         // Nearer: every mode passes, and only opaque writes its depth
-        step(s"nearer in mode $mode", base, Draw(tri, flatZ(500), color = red, mode = mode))
+        step(s"nearer in mode $mode", base, square(500, Red).copy(mode = mode))
         // Farther with the test off: every mode passes, and only opaque writes its depth, as in the reference
-        step(s"the test off in mode $mode", base, Draw(tri, flatZ(60000), color = red, mode = mode, zTest = false))
+        step(s"the test off in mode $mode", base, square(60000, Red).copy(mode = mode, zTest = false))
       }
-      step("zWrite off", base, Draw(tri, flatZ(500), color = red, zWrite = false))
-      step("zWrite off, then a farther one passes", Draw(tri, flatZ(500), color = red, zWrite = false), base)
-      step("the test off, zWrite off", base, Draw(tri, flatZ(60000), color = red, zTest = false, zWrite = false))
+      step("zWrite off", base, square(500, Red).copy(zWrite = false))
+      step("zWrite off, then a farther one passes", square(500, Red).copy(zWrite = false), base)
+      step("the test off, zWrite off", base, square(60000, Red).copy(zTest = false, zWrite = false))
       // A sloped plane that crosses a flat one, and a plane whose values leave the depth range
-      step(
-        "crossing planes",
-        base,
-        Draw(
-          tri,
-          zPlane(Seq((320L, 320L), (1600L, 320L), (320L, 1600L)), Seq(0.0, 2000.0, 2000.0), tri),
-          color = red
-        )
-      )
+      step("crossing planes", base, ready(RasterCases.Crossing))
       val raw = coverage(tri).map(p => planeAt(wild, tri, p % Width, p / Width) >> DepthFracBits)
       assert(raw.exists(_ < 0) && raw.exists(_ > DepthMax), "the wild plane leaves the depth range at both ends")
-      step("depths clamped at both ends", Draw(tri, wild, color = red))
+      step("depths clamped at both ends", base.copy(z = wild))
 
       // Color planes, sloped, whose channels leave 0 to 255 at both ends
-      val corners = Seq((320L, 320L), (1600L, 320L), (320L, 1600L))
-      val rgbs    = Seq(Seq(-60.0, 300.0, 128.0), Seq(300.0, 128.0, -60.0), Seq(128.0, -60.0, 300.0))
-      val shaded  = colorPlanes(corners, rgbs, tri)
-      val chan    = for (pl <- shaded; p <- coverage(tri)) yield planeAt(pl, tri, p % Width, p / Width) >> ColorFracBits
+      val shaded = ready(RasterCases.ColorsOutOfRange)
+      val chan   =
+        for (pl <- shaded.color; p <- coverage(tri)) yield planeAt(pl, tri, p % Width, p / Width) >> ColorFracBits
       assert(chan.exists(_ < 0) && chan.exists(_ > ChannelMax), "the shaded planes leave 0 to 255 at both ends")
-      step("color planes clamped at both ends", Draw(tri, flatZ(500), shaded))
-      step("wild color planes", Draw(tri, flatZ(500), wildColor))
+      step("color planes clamped at both ends", shaded)
+      step("wild color planes", shaded.copy(color = wildColor))
     }
   }
 
@@ -568,12 +562,14 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     // floor, lies above the exact value minus 1.005 and below it plus 0.005. It is mostly the exact
     // value floored, and can be one more or one less when the exact value is within 0.005 of an
     // integer
-    def precise(what: String, vertices: Seq[(Long, Long)], rgbs: Seq[Seq[Double]], s: Setup, planes: Seq[Plane]) =
-      for (k <- 0 until 3; p <- coverage(s)) {
-        val (x, y) = (p % Width, p / Width)
-        val exact  = math.min(ChannelMax.toDouble, math.max(0.0, exactAt(vertices, rgbs.map(_(k)), x, y)))
-        val got    = math.min(ChannelMax.toLong, math.max(0L, planeAt(planes(k), s, x, y) >> ColorFracBits))
-        assert(exact - got > -0.005 && exact - got < 1.005, s"$what: channel $k at ${at(p)} is $got, exactly $exact")
+    def precise(what: String, t: Triangle, d: Draw): Unit =
+      for (p <- coverage(d.setup)) {
+        val exact = RasterOracle.at(t, p).color
+        val got   = gouraudAt(d, p % Width, p / Width)
+        for (k <- 0 until 3) {
+          val below = math.min(ChannelMax.toDouble, math.max(0.0, exact(k))) - got(k)
+          assert(below > -0.005 && below < 1.005, s"$what: channel $k at ${at(p)} is ${got(k)}, exactly ${exact(k)}")
+        }
       }
 
     simulate(new RasterCore) { c =>
@@ -582,70 +578,37 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
 
       // Flat colors side by side, over a background they all differ from: the planes step by 0,
       // and RGB565 drops the low 3, 2 and 3 bits of R, G and B
-      val flats = Seq(
-        (0, 0, 0)       -> 0x0000,
-        (255, 255, 255) -> 0xffff,
-        (255, 0, 0)     -> 0xf800,
-        (0, 255, 0)     -> 0x07e0,
-        (0, 0, 255)     -> 0x001f,
-        (7, 3, 7)       -> 0x0000,
-        (8, 4, 8)       -> 0x0821,
-        (128, 64, 200)  -> 0x8219
-      )
       clear(c, f, Clear(color = true, depth = true, colorValue = 0x1234))
-      val placed = for ((((r, g, b), want), k) <- flats.zipWithIndex) yield {
-        val s = setup(Seq(corner(40 * k + 2, 2), corner(40 * k + 38, 2), corner(40 * k + 2, 38)))
-          .getOrElse(fail(s"flat color $k: no triangle"))
-        draw(c, f, Draw(s, flatZ(500), flatColor(r, g, b)))
-        (s, want)
+      for ((t, _) <- RasterCases.FlatColors) {
+        draw(c, f, ready(t))
       }
       waitIdle(c)
       swap(c, f)
       compare(c, f, everyPixel, "flat colors")
-      for ((s, want) <- placed; p <- coverage(s))
-        assert(f.color(f.front)(p) == want, f"flat colors: ${at(p)} is 0x${f.color(f.front)(p)}%04x, want 0x$want%04x")
+      for ((t, want) <- RasterCases.FlatColors; p <- coverage(ready(t).setup)) {
+        val got = f.color(f.front)(p)
+        assert(got == want, f"flat colors: ${at(p)} is 0x$got%04x, want 0x$want%04x")
+      }
 
-      // Triangles with a color at each vertex, checked against exact interpolation and then drawn;
-      // the R, G and B planes of each triangle are returned
-      def shade(what: String, triangles: Seq[Seq[((Long, Long), Seq[Double])]]): Seq[Seq[Plane]] = {
+      // Triangles with a color at each vertex, checked against exact interpolation and then drawn
+      def shade(what: String, triangles: Seq[Triangle]): Unit = {
         clear(c, f, Clear(color = true, depth = true, colorValue = 0x1234))
-        val planes = for (t <- triangles) yield {
-          val (vertices, rgbs) = t.unzip
-          val s                = setup(vertices).getOrElse(fail(s"$what: no triangle"))
-          val rgb              = colorPlanes(vertices, rgbs, s)
-          assert(coverage(s).nonEmpty, s"$what: the triangle covers no pixel")
-          precise(what, vertices, rgbs, s, rgb)
-          draw(c, f, Draw(s, flatZ(500), rgb))
-          rgb
+        for (t <- triangles) {
+          val d = ready(t)
+          assert(coverage(d.setup).nonEmpty, s"$what: the triangle covers no pixel")
+          precise(what, t, d)
+          draw(c, f, d)
         }
         waitIdle(c)
         swap(c, f)
         compare(c, f, everyPixel, what)
-        planes
       }
-      // The whole screen: two triangles that share the diagonal, red, green, blue and white corners
-      val (tl, tr, bl, br) = (corner(0, 0), corner(Width, 0), corner(0, Height), corner(Width, Height))
-      val (r, g, b, w) = (Seq(255.0, 0.0, 0.0), Seq(0.0, 255.0, 0.0), Seq(0.0, 0.0, 255.0), Seq(255.0, 255.0, 255.0))
-      shade("a gradient over the whole screen", Seq(Seq(tl -> r, tr -> g, bl -> b), Seq(tr -> g, br -> w, bl -> b)))
-      // Every channel darker to the right and downward, and a sliver from black to white across
-      // three rows, whose steps are large
-      val Seq(down, sliver) = shade(
-        "negative slopes and a sliver",
-        Seq(
-          Seq(
-            corner(20, 20)  -> Seq(250.0, 240.0, 230.0),
-            corner(200, 20) -> Seq(10.0, 5.0, 0.0),
-            corner(20, 200) -> Seq(0.0, 10.0, 20.0)
-          ),
-          Seq(
-            corner(5, 5)   -> Seq(0.0, 0.0, 0.0),
-            corner(300, 6) -> Seq(128.0, 128.0, 128.0),
-            corner(5, 8)   -> Seq(255.0, 255.0, 255.0)
-          )
-        )
-      )
+      shade("a gradient over the whole screen", RasterCases.ScreenGradient)
+      shade("negative slopes and steep colors", Seq(RasterCases.NegativeSlopes, RasterCases.SteepColors))
+      val down  = ready(RasterCases.NegativeSlopes).color
+      val steep = ready(RasterCases.SteepColors).color
       assert(down.forall(pl => pl.stepX < 0 && pl.stepY < 0), "every channel steps down in x and in y")
-      assert(sliver.forall(_.stepY > (60L << ColorFracBits)), "the sliver steps by more than 60 a row")
+      assert(steep.forall(_.stepY > (60L << ColorFracBits)), "the steep colors step by more than 60 a row")
     }
   }
 
@@ -678,19 +641,6 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   /** How far `a` is from the nearest whole number. */
   private def fromWhole(a: Double): Double = math.abs(a - math.rint(a))
 
-  /** A textured triangle with a white Gouraud color, from the vertices in whole pixels, their texel
-    * coordinates and their w; and its vertices in 1/32 pixel.
-    */
-  private def texturedTriangle(
-      corners: Seq[(Int, Int)],
-      sts: Seq[(Double, Double)],
-      ws: Seq[Double]
-  ): (Draw, Seq[(Long, Long)]) = {
-    val vertices = corners.map { case (x, y) => corner(x, y) }
-    val s        = setup(vertices).getOrElse(fail(s"no triangle at $corners"))
-    (Draw(s, flatZ(500), white, tex = texPlanes(vertices, sts, ws, s), texture = true), vertices)
-  }
-
   behavior of "RasterCore texturing (milestone 4)"
 
   it should "take the nearest texel, and wrap texel coordinates below 0 and from 128 on (GL_REPEAT)" in {
@@ -706,55 +656,46 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     // texel coordinates are at least 0.15 from a texel edge, so the nearest texel is certain:
     //   1. one texel per pixel, u = x - 200 and v = y + 300: u is below 0 on the left, v is 300 to 540
     //   2. two texels per pixel to the left, u = -2x + 0.3, and half a texel per row, v = y/2 + 0.1
-    val names                          = Seq("one texel per pixel", "a negative slope and a slope below one")
-    def uOf(k: Int, x: Double): Double = if (k == 0) x - 200 else -2 * x + 0.3
-    def vOf(k: Int, y: Double): Double = if (k == 0) y + 300 else y / 2 + 0.1
-    val halves = Seq(Seq((0, 0), (0, Height), (Width, 0)), Seq((Width, 0), (0, Height), (Width, Height)))
+    def check(
+        c: RasterCore,
+        f: Frame,
+        what: String,
+        halves: Seq[Triangle],
+        uOf: Double => Double,
+        vOf: Double => Double
+    ) = {
+      clear(c, f, Clear(color = true, depth = true))
+      for (t <- halves) {
+        draw(c, f, ready(t))
+      }
+      swap(c, f)
+      compare(c, f, everyPixel, what)
+      for (y <- 0 until Height) {
+        for (x <- 0 until Width) {
+          val want = (wrap(math.floor(uOf(x + 0.5)).toInt), wrap(math.floor(vOf(y + 0.5)).toInt))
+          val got  = texelOf(f.color(f.front)(pixel(x, y)))
+          assert(got == want, s"$what: ${at(pixel(x, y))} took the texel $got, want $want")
+        }
+      }
+    }
 
     simulate(new RasterCore) { c =>
       init(c)
       val f = new Frame
       uploadCoordTexture(c, f)
-      for (k <- 0 until 2) {
-        clear(c, f, Clear(color = true, depth = true))
-        for (h <- halves) {
-          val sts    = h.map { case (x, y) => (uOf(k, x), vOf(k, y)) }
-          val (d, _) = texturedTriangle(h, sts, Seq(1.0, 1.0, 1.0))
-          draw(c, f, d)
-        }
-        swap(c, f)
-        compare(c, f, everyPixel, names(k))
-        for (y <- 0 until Height) {
-          for (x <- 0 until Width) {
-            val u    = uOf(k, x + 0.5)
-            val v    = vOf(k, y + 0.5)
-            val want = (wrap(math.floor(u).toInt), wrap(math.floor(v).toInt))
-            val got  = texelOf(f.color(f.front)(pixel(x, y)))
-            assert(got == want, s"${names(k)}: ${at(pixel(x, y))} took the texel $got, want $want")
-          }
-        }
-      }
+      check(c, f, "one texel per pixel", RasterCases.WrapShift, RasterCases.uShift, RasterCases.vShift)
+      check(c, f, "a negative slope and a slope below one", RasterCases.WrapBack, RasterCases.uBack, RasterCases.vHalf)
     }
   }
 
   it should "take the texel of the exact perspective-correct coordinates, away from texel edges" in {
-    // A floor seen at a slant, in two triangles: the near edge at the bottom (w = 1), the far edge
-    // higher up (w = 6), and 4 x 4 repeats of the texture
-    val corners = Seq((10, 230), (310, 230), (250, 40), (70, 40))
-    val sts     = Seq((0.0, 0.0), (512.0, 0.0), (512.0, 512.0), (0.0, 512.0))
-    val ws      = Seq(1.0, 1.0, 6.0, 6.0)
-    val halves  = Seq(Seq(0, 1, 2), Seq(0, 2, 3))
-
     simulate(new RasterCore) { c =>
       init(c)
       val f = new Frame
       uploadCoordTexture(c, f)
       clear(c, f, Clear(color = true, depth = true))
-      val draws = ArrayBuffer[Draw]()
-      for (h <- halves) {
-        val (d, _) = texturedTriangle(h.map(corners(_)), h.map(sts(_)), h.map(ws(_)))
-        draw(c, f, d)
-        draws += d
+      for (t <- RasterCases.Floor) {
+        draw(c, f, ready(t))
       }
       swap(c, f)
       compare(c, f, everyPixel, "a floor in perspective")
@@ -763,26 +704,23 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       var checked       = 0
       var affineDiffers = 0
       var worst         = 0.0
-      for (k <- 0 until 2) {
-        val d        = draws(k)
-        val vertices = halves(k).map(i => corner(corners(i)._1, corners(i)._2))
-        val hst      = halves(k).map(sts(_))
-        val hw       = halves(k).map(ws(_))
+      for (t <- RasterCases.Floor) {
+        val d = ready(t)
         for (p <- coverage(d.setup)) {
-          val x      = p % Width
-          val y      = p / Width
-          val (u, v) = exactUv(vertices, hst, hw, x, y)
+          val x     = p % Width
+          val y     = p / Width
+          val exact = RasterOracle.at(t, p)
+          val u     = exact.u
+          val v     = exact.v
           covered += 1
 
           // The coordinates of the model, which are those of the hardware, against the exact ones
-          val q   = planeAt(d.tex.q, d.setup, x, y)
-          val uHw = texCoord(planeAt(d.tex.s, d.setup, x, y), q, d.tex.uvShift) / 512.0
-          val vHw = texCoord(planeAt(d.tex.t, d.setup, x, y), q, d.tex.uvShift) / 512.0
-          worst = math.max(worst, math.abs(Math.IEEEremainder(uHw - u, TexSize)))
-          worst = math.max(worst, math.abs(Math.IEEEremainder(vHw - v, TexSize)))
+          val (uHw, vHw) = uvAt(d, x, y)
+          worst = math.max(worst, math.abs(Math.IEEEremainder(uHw / 512.0 - u, TexSize)))
+          worst = math.max(worst, math.abs(Math.IEEEremainder(vHw / 512.0 - v, TexSize)))
 
           // Interpolating s straight across the screen would take another texel here
-          val uAffine = exactAt(vertices, hst.map(_._1), x, y)
+          val uAffine = RasterOracle.at(t.copy(ws = Seq(1.0, 1.0, 1.0)), p).u
           if (math.floor(uAffine) != math.floor(u)) affineDiffers += 1
 
           // Away from texel edges, the texel to take is certain
@@ -824,12 +762,17 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
         val (tr, tg, tb) = texels(k)
         val (r, g, b)    = colors(k)
         upload(c, f, k, (tr << 16) | (tg << 8) | tb)
-        val corners  = Seq((40 * k + 2, 2), (40 * k + 2, 38), (40 * k + 38, 2))
-        val vertices = corners.map { case (x, y) => corner(x, y) }
-        val s        = setup(vertices).getOrElse(fail(s"case $k: no triangle"))
-        val tex      = texPlanes(vertices, Seq.fill(3)((k + 0.5, 0.5)), Seq.fill(3)(1.0), s)
-        draw(c, f, Draw(s, flatZ(500), flatColor(r, g, b), tex = tex, texture = true))
-        for (p <- coverage(s)) {
+        val d = ready(
+          Triangle(
+            Seq(corner(40 * k + 2, 2), corner(40 * k + 2, 38), corner(40 * k + 38, 2)),
+            Seq.fill(3)(500.0),
+            Seq.fill(3)(Seq(r.toDouble, g.toDouble, b.toDouble)),
+            Seq.fill(3)((k + 0.5, 0.5)),
+            texture = true
+          )
+        )
+        draw(c, f, d)
+        for (p <- coverage(d.setup)) {
           val got = f.color(f.back)(p)
           assert(got == wants(k), f"case $k: the model gives 0x$got%04x, want 0x${wants(k)}%04x")
         }
@@ -837,66 +780,35 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
 
       // A Gouraud gradient times the coordinate texture, in perspective
       uploadCoordTexture(c, f)
-      val (shaded, vertices) =
-        texturedTriangle(
-          Seq((10, 50), (10, 230), (300, 50)),
-          Seq((0.0, 0.0), (0.0, 180.0), (290.0, 0.0)),
-          Seq(1.0, 2.0, 3.0)
-        )
-      val rgbs = Seq(Seq(255.0, 0.0, 30.0), Seq(0.0, 255.0, 200.0), Seq(128.0, 128.0, 255.0))
-      draw(c, f, shaded.copy(color = colorPlanes(vertices, rgbs, shaded.setup)))
+      draw(c, f, ready(RasterCases.ShadedTexture))
 
       // Texturing off, with texture planes that are not zero: the Gouraud color alone
-      val plain = setup(Seq(corner(200, 120), corner(200, 230), corner(310, 120))).getOrElse(fail("no triangle"))
-      draw(c, f, Draw(plain, flatZ(100), flatColor(0, 255, 0), tex = wildTex.copy(uvShift = 17)))
+      val plain = ready(flat(Seq(corner(200, 120), corner(200, 230), corner(310, 120)), 100, Green))
+      draw(c, f, plain.copy(tex = wildTex.copy(uvShift = 17)))
       swap(c, f)
       compare(c, f, everyPixel, "texels times the Gouraud color, and texturing off")
-      for (p <- coverage(plain)) {
+      for (p <- coverage(plain.setup)) {
         assert(f.color(f.front)(p) == 0x07e0, s"texturing off: ${at(p)} is not the green of the Gouraud color")
       }
     }
   }
 
-  it should "match the model on 1,000 random triangles, seed 1" in {
-    val rng                      = new scala.util.Random(1)
-    def triangle(): Option[Draw] = {
-      val (cx, cy) = (rng.between(-40.0, Width + 40.0), rng.between(-40.0, Height + 40.0))
-      val vertices = Seq.fill(3)((quantize(cx + rng.between(-48.0, 48.0)), quantize(cy + rng.between(-48.0, 48.0))))
-      val zs       = Seq.fill(3)(rng.between(0.0, DepthMax.toDouble))
-      val rgbs     = Seq.fill(3)(Seq.fill(3)(rng.between(0.0, ChannelMax + 1.0)))
-      val sts      = Seq.fill(3)((rng.between(-300.0, 300.0), rng.between(-300.0, 300.0)))
-      val ws       = Seq.fill(3)(rng.between(1.0, 20.0))
-      def chance(p: Double) = rng.nextDouble() < p
-      def anyPlane()        = Plane(rng.nextInt().toLong, rng.nextInt().toLong, rng.nextInt().toLong)
-      setup(vertices).map { s =>
-        val z     = if (chance(0.8)) zPlane(vertices, zs, s) else anyPlane()
-        val color = if (chance(0.8)) colorPlanes(vertices, rgbs, s) else Seq.fill(3)(anyPlane())
-        val tex   =
-          if (chance(0.8)) texPlanes(vertices, sts, ws, s)
-          else TexPlanes(anyPlane(), anyPlane(), anyPlane(), rng.nextInt(32))
-        Draw(
-          s,
-          z,
-          color,
-          mode = rng.nextInt(4),
-          zTest = chance(0.9),
-          zWrite = chance(0.9),
-          tex = tex,
-          texture = chance(0.5)
-        )
-      }
-    }
-    val draws  = Iterator.continually(triangle()).flatten.take(1000).toSeq
-    val texels = Seq.fill(Level0Texels)(rng.nextInt(1 << 24))
+  /** A random texture, seed 1. */
+  private val randomTexels = {
+    val rng = new scala.util.Random(1)
+    Seq.fill(Level0Texels)(rng.nextInt(1 << 24))
+  }
 
+  /** Draws the triangles, 100 a frame, and compares every frame with the model. A frame draws over
+    * the buffer shown two swaps before, and over the depth of every frame before.
+    */
+  private def drawFrames(draws: Seq[Draw]): Unit =
     simulate(new RasterCore) { c =>
       init(c)
       val f = new Frame
       for (i <- 0 until Level0Texels) {
-        upload(c, f, i, texels(i))
+        upload(c, f, i, randomTexels(i))
       }
-      // Both color buffers cleared, then ten frames of 100 triangles, each compared: a frame draws
-      // over the buffer shown two swaps before, and over the depth of every frame before
       clear(c, f, Clear(color = true, depth = true, colorValue = 0x0000, depthValue = DepthMax))
       swap(c, f)
       clear(c, f, Clear(color = true, depth = false, colorValue = 0x0000))
@@ -904,9 +816,31 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
         frame.foreach(draw(c, f, _))
         waitIdle(c)
         swap(c, f)
-        compare(c, f, everyPixel, s"after random triangle ${100 * k + frame.size}")
+        compare(c, f, everyPixel, s"after triangle ${100 * k + frame.size}")
       }
       info(s"${draws.size} triangles, ${draws.map(d => coverage(d.setup).size).sum} covered pixels")
     }
+
+  behavior of "RasterCore on random triangles"
+
+  it should "match the model on 1,000 random triangles, seed 1" in {
+    val draws = RasterCases.random(1000).flatMap(drawOf(_))
+    assert(draws.size == 1000)
+    drawFrames(draws)
+  }
+
+  it should "match the model on 200 triangles whose planes are random numbers" in {
+    // These planes belong to no vertices, so the oracle has nothing to say about them. They leave
+    // every range and wrap around
+    val rng               = new scala.util.Random(3)
+    def anyPlane(): Plane = Plane(rng.nextInt().toLong, rng.nextInt().toLong, rng.nextInt().toLong)
+    val draws             = for (d <- RasterCases.random(200).flatMap(drawOf(_))) yield {
+      d.copy(
+        z = anyPlane(),
+        color = Seq.fill(3)(anyPlane()),
+        tex = TexPlanes(anyPlane(), anyPlane(), anyPlane(), rng.nextInt(32))
+      )
+    }
+    drawFrames(draws)
   }
 }
