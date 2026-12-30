@@ -689,6 +689,50 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
 
   behavior of "RasterCore texturing (milestone 4)"
 
+  it should "take the nearest texel, and wrap texel coordinates below 0 and from 128 on (GL_REPEAT)" in {
+    for (y <- 0 until TexSize) {
+      for (x <- 0 until TexSize) {
+        val t      = coordTexel(x, y)
+        val rgb565 = (((t >> 16) & 0xff) >> 3) << 11 | (((t >> 8) & 0xff) >> 2) << 5 | ((t & 0xff) >> 3)
+        assert(rgb565 == (x << 9 | y << 2), s"the coordinate texel ($x,$y) shows ${rgb565.toHexString}")
+      }
+    }
+
+    // Two mappings over the whole screen, with w = 1 (no perspective). At every pixel center the
+    // texel coordinates are at least 0.15 from a texel edge, so the nearest texel is certain:
+    //   1. one texel per pixel, u = x - 200 and v = y + 300: u is below 0 on the left, v is 300 to 540
+    //   2. two texels per pixel to the left, u = -2x + 0.3, and half a texel per row, v = y/2 + 0.1
+    val names                          = Seq("one texel per pixel", "a negative slope and a slope below one")
+    def uOf(k: Int, x: Double): Double = if (k == 0) x - 200 else -2 * x + 0.3
+    def vOf(k: Int, y: Double): Double = if (k == 0) y + 300 else y / 2 + 0.1
+    val halves = Seq(Seq((0, 0), (0, Height), (Width, 0)), Seq((Width, 0), (0, Height), (Width, Height)))
+
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      uploadCoordTexture(c, f)
+      for (k <- 0 until 2) {
+        clear(c, f, Clear(color = true, depth = true))
+        for (h <- halves) {
+          val sts    = h.map { case (x, y) => (uOf(k, x), vOf(k, y)) }
+          val (d, _) = texturedTriangle(h, sts, Seq(1.0, 1.0, 1.0))
+          draw(c, f, d)
+        }
+        swap(c, f)
+        compare(c, f, everyPixel, names(k))
+        for (y <- 0 until Height) {
+          for (x <- 0 until Width) {
+            val u    = uOf(k, x + 0.5)
+            val v    = vOf(k, y + 0.5)
+            val want = (wrap(math.floor(u).toInt), wrap(math.floor(v).toInt))
+            val got  = texelOf(f.color(f.front)(pixel(x, y)))
+            assert(got == want, s"${names(k)}: ${at(pixel(x, y))} took the texel $got, want $want")
+          }
+        }
+      }
+    }
+  }
+
   it should "match the model on 1,000 random triangles, seed 1" in {
     val rng                      = new scala.util.Random(1)
     def triangle(): Option[Draw] = {
