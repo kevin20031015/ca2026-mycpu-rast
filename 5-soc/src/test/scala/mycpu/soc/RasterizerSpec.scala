@@ -17,6 +17,10 @@ import scala.collection.mutable.ArrayBuffer
   *
   * Milestone 3: Gouraud color: flat colors exactly, and gradients within one step of the exact
   * interpolation ([[RasterModel.exactAt]]).
+  *
+  * Milestone 4: perspective-correct texturing with the nearest texel: the texel each pixel takes,
+  * against the exact coordinates ([[RasterModel.exactUv]]), texture wrapping, the texel times the
+  * Gouraud color, and the order of texel writes and triangles.
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   import Rasterizer.{
@@ -797,6 +801,59 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
         f"$covered pixels, $checked away from texel edges; coordinates within $worst%.4f texels of exact; " +
           s"straight interpolation would take another column at $affineDiffers"
       )
+    }
+  }
+
+  it should "multiply the texel by the Gouraud color, and leave the texture out when texturing is off" in {
+    // Texel, Gouraud color, and the RGB565 of texel * color / 255 rounded down, worked out by hand
+    val texels = Seq((200, 100, 50), (255, 255, 255), (101, 101, 101), (255, 0, 128))
+    val colors = Seq((255, 255, 255), (128, 64, 32), (100, 100, 100), (255, 255, 0))
+    val wants  = Seq(
+      0xcb26, // white keeps the texel: 200 >> 3 = 25, 100 >> 2 = 25, 50 >> 3 = 6
+      0x8204, // a white texel gives the color: 128 >> 3 = 16, 64 >> 2 = 16, 32 >> 3 = 4
+      0x2124, // 101 * 100 / 255 = 39.6, so 39 in every channel: 4, 9, 4
+      0xf800  // 0 in the texel or in the color gives 0
+    )
+
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      clear(c, f, Clear(color = true, depth = true, colorValue = 0x1234))
+      // Case k: a triangle whose every pixel takes texel k (row 0, column k)
+      for (k <- 0 until 4) {
+        val (tr, tg, tb) = texels(k)
+        val (r, g, b)    = colors(k)
+        upload(c, f, k, (tr << 16) | (tg << 8) | tb)
+        val corners  = Seq((40 * k + 2, 2), (40 * k + 2, 38), (40 * k + 38, 2))
+        val vertices = corners.map { case (x, y) => corner(x, y) }
+        val s        = setup(vertices).getOrElse(fail(s"case $k: no triangle"))
+        val tex      = texPlanes(vertices, Seq.fill(3)((k + 0.5, 0.5)), Seq.fill(3)(1.0), s)
+        draw(c, f, Draw(s, flatZ(500), flatColor(r, g, b), tex = tex, texture = true))
+        for (p <- coverage(s)) {
+          val got = f.color(f.back)(p)
+          assert(got == wants(k), f"case $k: the model gives 0x$got%04x, want 0x${wants(k)}%04x")
+        }
+      }
+
+      // A Gouraud gradient times the coordinate texture, in perspective
+      uploadCoordTexture(c, f)
+      val (shaded, vertices) =
+        texturedTriangle(
+          Seq((10, 50), (10, 230), (300, 50)),
+          Seq((0.0, 0.0), (0.0, 180.0), (290.0, 0.0)),
+          Seq(1.0, 2.0, 3.0)
+        )
+      val rgbs = Seq(Seq(255.0, 0.0, 30.0), Seq(0.0, 255.0, 200.0), Seq(128.0, 128.0, 255.0))
+      draw(c, f, shaded.copy(color = colorPlanes(vertices, rgbs, shaded.setup)))
+
+      // Texturing off, with texture planes that are not zero: the Gouraud color alone
+      val plain = setup(Seq(corner(200, 120), corner(200, 230), corner(310, 120))).getOrElse(fail("no triangle"))
+      draw(c, f, Draw(plain, flatZ(100), flatColor(0, 255, 0), tex = wildTex.copy(uvShift = 17)))
+      swap(c, f)
+      compare(c, f, everyPixel, "texels times the Gouraud color, and texturing off")
+      for (p <- coverage(plain)) {
+        assert(f.color(f.front)(p) == 0x07e0, s"texturing off: ${at(p)} is not the green of the Gouraud color")
+      }
     }
   }
 

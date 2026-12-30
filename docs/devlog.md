@@ -95,3 +95,50 @@ Result: 10 of 10 passed (3 min 51 s).
 
 Directed cases: flat colors, gradients, negative slopes, a sliver, and degenerate and off-screen
 triangles (IDs 6, 7 and 12).
+
+## Milestone 4: perspective-correct texturing with nearest-texel sampling
+
+The S (s/w), T (t/w) and Q (1/w) planes, the reciprocal unit `Recip` in
+`5-soc/src/main/scala/mycpu/soc/Recip.scala`, and one 128 x 128 texture.
+
+```
+sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RecipSpec"
+```
+
+Result: 1 of 1 passed (2 min 38 s), 1,065,633 inputs, 0 mismatches.
+
+```
+[info] RecipSpec:
+[info] Recip
+[info] - should match the model on every input below 2^16, the powers of two and their neighbors, and random inputs
+[info]   + 1065633 inputs (65,536 below 2^16, 97 powers of two and neighbors, 1000000 random), 0 mismatches; largest relative error 1.61e-05
+[info] Tests: succeeded 1, failed 0, canceled 0, ignored 0, pending 0
+```
+
+```
+sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RasterizerSpec"
+```
+
+Result: 13 of 13 passed (5 min 14 s).
+
+```
+[info] - should give shared edges to exactly one of the two triangles
+[info] - should come out of the setup of the model, which skips the degenerate and off-screen triangles
+[info] - should cover the pixels of the model in scan order, one pixel per cycle
+[info] - should hold a fragment that is not taken, and lose or repeat none
+[info] - should clear the back buffer, show it only after a swap and a vertical blank, and count frames
+[info] - should keep the nearer pixel whatever the order of drawing
+[info] - should take the next triangle while the pixels before it are on their way, and make the other commands wait for them
+[info] - should follow the depth rule of each mode on ties, write depth only when allowed, and clamp colors
+[info] - should shade flat colors exactly, and gradients and negative slopes within one step of exact interpolation
+[info] - should take the nearest texel, and wrap texel coordinates below 0 and from 128 on (GL_REPEAT)
+[info] - should take the texel of the exact perspective-correct coordinates, away from texel edges
+[info]   + 45600 pixels, 39096 away from texel edges; coordinates within 0.0095 texels of exact; straight interpolation would take another column at 45073
+[info] - should multiply the texel by the Gouraud color, and leave the texture out when texturing is off
+[info] - should match the model on 1,000 random triangles, seed 1
+[info]   + 1000 triangles, 523616 covered pixels
+[info] Tests: succeeded 13, failed 0, canceled 0, ignored 0, pending 0
+```
+
+Directed cases: texture wrapping (coordinates below 0 and from 128 on), perspective against exact
+coordinates, the texel times the Gouraud color, and texel writes in order with triangles.
