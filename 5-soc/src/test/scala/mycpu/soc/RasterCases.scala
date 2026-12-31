@@ -2,7 +2,11 @@ package mycpu.soc
 
 import scala.collection.mutable.ArrayBuffer
 
-/** The triangles of the rasterizer tests, given by their vertices. */
+/** The triangles of the rasterizer tests, given by their vertices.
+  *
+  * Two tests use the same lists: [[RasterizerSpec]] compares the hardware with [[RasterModel]], and
+  * [[RasterOracleSpec]] compares the model with [[RasterOracle]].
+  */
 object RasterCases {
   import Rasterizer.{ChannelMax, DepthMax, Height, Opaque, Width}
 

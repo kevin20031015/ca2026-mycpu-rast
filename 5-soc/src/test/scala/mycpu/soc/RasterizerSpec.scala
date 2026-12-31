@@ -6,7 +6,8 @@ import org.scalatest.flatspec.AnyFlatSpec
 
 import scala.collection.mutable.ArrayBuffer
 
-/** The rasterizer against [[RasterModel]], on the triangles of [[RasterCases]].
+/** The rasterizer against [[RasterModel]], on the triangles of [[RasterCases]]. That the model itself
+  * is right is the job of [[RasterOracleSpec]].
   *
   * Milestone 1: [[RasterWalker]] against [[RasterModel.coverage]], on the twelve triangles of
   * `m1-vectors-v0.3.csv`, which has their edges too, and [[RasterModel.setup]] and
