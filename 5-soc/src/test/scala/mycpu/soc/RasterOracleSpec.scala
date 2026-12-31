@@ -130,4 +130,35 @@ class RasterOracleSpec extends AnyFlatSpec {
     assert(tally.triangles - tally.skipped == 1000)
     info(tally.report)
   }
+
+  it should "draw every pixel on a shared edge exactly once, on 1,000 random pairs, seed 2" in {
+    var pairs   = 0
+    var pixels  = 0
+    var holes   = 0
+    var doubles = 0
+    val onEdge  = Array(0, 0) // in the pairs with a random edge, and in those with one through pixel centers
+    for ((pair, k) <- RasterCases.pairs(1000).zipWithIndex) {
+      val first  = Seq(pair.a, pair.b, pair.c)
+      val second = Seq(pair.b, pair.a, pair.d)
+      val masks  = Seq(first, second).map { vertices =>
+        val got = modelCoverage(vertices)
+        sameCoverage(s"pair $k", got, RasterOracle.covered(vertices))
+        got.toSet
+      }
+      val edge = RasterOracle.onEdge(pair.a, pair.b)
+      pairs += 1
+      pixels += masks(0).size + masks(1).size
+      onEdge(k % 2) += edge.size
+      doubles += (masks(0) & masks(1)).size
+      holes += edge.count(p => !masks(0)(p) && !masks(1)(p))
+    }
+    assert(pairs == 1000)
+    assert(onEdge(1) > 1000, s"only ${onEdge(1)} pixel centers lie on a shared edge")
+    assert(holes == 0 && doubles == 0, s"$holes holes and $doubles pixels drawn twice")
+    info(
+      s"$pairs pairs, $pixels pixels, coverage equal; pixel centers exactly on the shared edge: ${onEdge(0)} in the " +
+        s"500 pairs with a random edge, ${onEdge(1)} in the 500 with an edge through pixel centers; " +
+        s"$holes holes, $doubles drawn twice"
+    )
+  }
 }
