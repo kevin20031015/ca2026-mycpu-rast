@@ -17,6 +17,7 @@ object RasterCases {
     *   - colors: R, G and B, 0 to 255
     *   - texels: the texture coordinates, in texels
     *   - ws: w of clip space, the distance from the camera
+    *   - filter: choose a level of the texture for each pixel, and mix four texels
     */
   final case class Triangle(
       vertices: Seq[(Long, Long)],
@@ -27,7 +28,8 @@ object RasterCases {
       mode: Int = Opaque,
       zTest: Boolean = true,
       zWrite: Boolean = true,
-      texture: Boolean = false
+      texture: Boolean = false,
+      filter: Boolean = false
   )
 
   val Red   = Seq(255.0, 0.0, 0.0)
@@ -182,6 +184,74 @@ object RasterCases {
     texture = true
   )
 
+  // ---- Directed cases: the levels of the texture, filtering and blending ----
+
+  /** The square of `size` pixels with the top left corner at (x, y), in two triangles, with the texel
+    * coordinates given for a point (dx, dy) pixels to the right of and below that corner.
+    */
+  def picture(x: Int, y: Int, size: Int)(uv: (Double, Double) => (Double, Double)): Seq[Triangle] =
+    Seq(Seq((0, 0), (0, size), (size, 0)), Seq((size, 0), (0, size), (size, size))).map { points =>
+      Triangle(
+        points.map { case (dx, dy) => corner(x + dx, y + dy) },
+        Seq.fill(3)(500.0),
+        Seq.fill(3)(White),
+        texels = points.map { case (dx, dy) => uv(dx, dy) },
+        texture = true,
+        filter = true
+      )
+    }
+
+  /** Texels per pixel, and the level each must take: level l from 2^l texels on, and 7 at most. */
+  val LevelScales = Seq(
+    0.25   -> 0,
+    1.0    -> 0,
+    1.9375 -> 0,
+    2.0    -> 1,
+    3.9375 -> 1,
+    4.0    -> 2,
+    7.9375 -> 2,
+    8.0    -> 3,
+    16.0   -> 4,
+    31.5   -> 4,
+    32.0   -> 5,
+    64.0   -> 6,
+    127.0  -> 6,
+    128.0  -> 7,
+    500.0  -> 7
+  )
+
+  /** One small picture for each scale (columns), and for each way the scale can show (rows): u to the
+    * right, u downward, v to the right, v downward. The other direction moves by a quarter of a texel.
+    * Each comes with its level.
+    */
+  val LevelPictures: Seq[(Seq[Triangle], Int)] =
+    for (((scale, level), k) <- LevelScales.zipWithIndex; way <- 0 until 4) yield {
+      val triangles = picture(4 + 20 * k, 4 + 20 * way, 16) { (dx, dy) =>
+        way match {
+          case 0 => (scale * dx, dy / 4)
+          case 1 => (scale * dy, dx / 4)
+          case 2 => (dy / 4, scale * dx)
+          case 3 => (dx / 4, scale * dy)
+        }
+      }
+      (triangles, level)
+    }
+
+  /** Each level of the texture, drawn at its own size: one pixel shows exactly one texel. Level 0 is at
+    * the top left, and the others follow to the right.
+    */
+  val LevelCorners = Seq((0, 0), (130, 0), (196, 0), (230, 0), (248, 0), (258, 0), (264, 0), (268, 0))
+
+  val EveryTexel: Seq[Seq[Triangle]] =
+    for (((x, y), level) <- LevelCorners.zipWithIndex) yield {
+      val scale = 1 << level
+      picture(x, y, 128 / scale)((dx, dy) => (scale * dx, scale * dy))
+    }
+
+  /** The floors again, with the filter. */
+  val FilteredFloor     = Floor.map(_.copy(filter = true))
+  val FilteredDeepFloor = DeepFloor.map(_.copy(filter = true))
+
   /** Every directed case, with its name. */
   val Directed: Seq[(String, Seq[Triangle])] = Seq(
     "a near and a far triangle"        -> Seq(Near, Far),
@@ -199,7 +269,11 @@ object RasterCases {
     "texture wrapping, 2 per pixel"    -> WrapBack,
     "a floor in perspective"           -> Floor,
     "a floor from near to far"         -> DeepFloor,
-    "a shaded texture"                 -> Seq(ShadedTexture)
+    "a shaded texture"                 -> Seq(ShadedTexture),
+    "the scales of the levels"         -> LevelPictures.flatMap(_._1),
+    "each level at its own size"       -> EveryTexel.flatten,
+    "a filtered floor"                 -> FilteredFloor,
+    "a filtered floor, near to far"    -> FilteredDeepFloor
   )
 
   // ---- Random cases ----
@@ -225,7 +299,8 @@ object RasterCases {
         mode = rng.nextInt(4),
         zTest = chance(0.9),
         zWrite = chance(0.9),
-        texture = chance(0.5)
+        texture = chance(0.8),
+        filter = chance(0.7)
       )
       all += t
       if (RasterModel.setup(t.vertices).isDefined) drawn += 1

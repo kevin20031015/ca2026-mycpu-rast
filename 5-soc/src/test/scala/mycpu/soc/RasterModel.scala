@@ -14,19 +14,25 @@ package mycpu.soc
   * Milestone 4: the reciprocal of [[Recip]] ([[recip]]), perspective-correct texture coordinates
   * from the S, T and Q planes ([[texCoord]]), the texture planes of a triangle ([[texPlanes]]), and
   * texturing with the nearest texel.
+  *
+  * Milestone 5: the level of the texture of each pixel ([[levelAt]]) and the mix of four
+  * texels ([[texelAt]]).
   */
 object RasterModel {
   import Rasterizer.{
+    AllTexels,
     ChannelMax,
     ColorFracBits,
     ColorPlanes,
     DepthFracBits,
     DepthMax,
     Height,
-    Level0Texels,
+    Levels,
+    LevelStart,
     Opaque,
     Pixels,
     TexBits,
+    TexSize,
     UvFracBits,
     Width
   }
@@ -236,6 +242,9 @@ object RasterModel {
   /** Texturing: a texel channel times a Gouraud channel, over 255, rounded down. */
   def modulate(texel: Int, color: Int): Int = texel * color / 255
 
+  /** The R, G and B of a texel, 0xRRGGBB. */
+  def channels(texel: Int): Seq[Int] = Seq((texel >> 16) & 0xff, (texel >> 8) & 0xff, texel & 0xff)
+
   /** A triangle to draw, with its planes and its per-triangle state ([[RasterDraw]]). */
   final case class Draw(
       setup: Setup,
@@ -245,7 +254,8 @@ object RasterModel {
       zTest: Boolean = true,
       zWrite: Boolean = true,
       tex: TexPlanes = NoTex,
-      texture: Boolean = false
+      texture: Boolean = false,
+      filter: Boolean = false
   )
 
   /** Setup of a whole triangle, from its vertices and the values at each; None when it is skipped. */
@@ -259,7 +269,8 @@ object RasterModel {
         t.zTest,
         t.zWrite,
         texPlanes(t.vertices, t.texels, t.ws, s),
-        t.texture
+        t.texture,
+        t.filter
       )
     }
 
@@ -278,29 +289,76 @@ object RasterModel {
     (u, v)
   }
 
+  /** The level of the texture for the pixel (x, y) of `d`: 0 without the filter. With it, the largest
+    * l from 0 to 7 for which one pixel to the right or down moves u or v by 2^l texels or more.
+    */
+  def levelAt(d: Draw, x: Int, y: Int): Int = {
+    if (!d.filter) return 0
+    val q = planeAt(d.tex.q, d.setup, x, y)
+
+    // The slope of st / Q, times Q^2
+    def slope(st: Plane, step: Long, qStep: Long): BigInt =
+      (BigInt(step) * BigInt(q) - BigInt(planeAt(st, d.setup, x, y)) * BigInt(qStep)).abs
+
+    val (s, t) = (d.tex.s, d.tex.t)
+    val most   = Seq(
+      slope(s, s.stepX, d.tex.q.stepX),
+      slope(s, s.stepY, d.tex.q.stepY),
+      slope(t, t.stepX, d.tex.q.stepX),
+      slope(t, t.stepY, d.tex.q.stepY)
+    ).max << d.tex.uvShift
+    var level = 0
+    while (level < Levels - 1 && most >= ((BigInt(q) * BigInt(q)) << (level + 1))) {
+      level += 1
+    }
+    level
+  }
+
+  /** The R, G and B that `texture` (all levels, by texel index) gives at (u, v), which have 9 fraction
+    * bits: the texel they fall in, or, with the filter, the mix of the four texels around them.
+    */
+  def texelAt(texture: Array[Int], level: Int, u: Int, v: Int, filter: Boolean): Seq[Int] = {
+    val size                      = TexSize >> level
+    def texel(row: Int, col: Int) = channels(texture(LevelStart(level) + (row % size) * size + col % size))
+    val one                       = 1 << UvFracBits
+    if (!filter) return texel(v / one, u / one)
+    // Half a texel back, in the texels of the level; one size of the level more keeps it above 0
+    val uFrom                     = (u >> level) - one / 2 + size * one
+    val vFrom                     = (v >> level) - one / 2 + size * one
+    val (col, row)                = (uFrom / one, vFrom / one)
+    val (toRight, toBelow)        = (uFrom % one, vFrom % one)
+    val (topLeft, topRight)       = (texel(row, col), texel(row, col + 1))
+    val (bottomLeft, bottomRight) = (texel(row + 1, col), texel(row + 1, col + 1))
+    for (k <- 0 until ColorPlanes) yield {
+      val top    = topLeft(k) * (one - toRight) + topRight(k) * toRight
+      val bottom = bottomLeft(k) * (one - toRight) + bottomRight(k) * toRight
+      (top * (one - toBelow) + bottom * toBelow) / (one * one)
+    }
+  }
+
   /** A clear ([[RasterClear]]). */
   final case class Clear(color: Boolean, depth: Boolean, colorValue: Int = 0, depthValue: Int = DepthMax)
 
   /** The buffers of [[RasterCore]]: two color buffers, of which `front` is shown, one depth buffer,
-    * the texture (128 rows of 128 texels, each 0xRRGGBB) and the count of swaps. A
+    * the texture (every level, by texel index, as 0xRRGGBB) and the count of swaps. A
     * buffer that the hardware has not cleared holds unknown words; the model starts them at 0, so
     * compare only what a clear has written, and draw with texels that have been written.
     */
   final class Frame {
     val color      = Array.fill(2, Pixels)(0)
     val depth      = Array.fill(Pixels)(0)
-    val texture    = Array.fill(Level0Texels)(0)
+    val texture    = Array.fill(AllTexels)(0)
     var front      = 0
     var frameCount = 0L
     def back: Int  = 1 - front
 
-    /** The RGB565 color of the pixel (x, y) of `d`. */
-    def colorAt(d: Draw, x: Int, y: Int): Int = {
-      val Seq(r, g, b) = gouraudAt(d, x, y)
-      if (!d.texture) return pack(r, g, b)
+    /** The R, G and B of the pixel (x, y) of `d`. */
+    def shadeAt(d: Draw, x: Int, y: Int): Seq[Int] = {
+      val gouraud = gouraudAt(d, x, y)
+      if (!d.texture) return gouraud
       val (u, v) = uvAt(d, x, y)
-      val tex    = texture((v >> UvFracBits) * 128 + (u >> UvFracBits))
-      pack(modulate((tex >> 16) & 0xff, r), modulate((tex >> 8) & 0xff, g), modulate(tex & 0xff, b))
+      val texel  = texelAt(texture, levelAt(d, x, y), u, v, d.filter)
+      for (k <- 0 until ColorPlanes) yield modulate(texel(k), gouraud(k))
     }
 
     def draw(d: Draw): Unit =
@@ -309,14 +367,15 @@ object RasterModel {
         val z      = depthAt(d, x, y)
         val pass   = !d.zTest || (if (d.mode == Opaque) z < depth(p) else z <= depth(p))
         if (pass) {
-          color(back)(p) = colorAt(d, x, y)
+          val Seq(r, g, b) = shadeAt(d, x, y)
+          color(back)(p) = pack(r, g, b)
           if (d.zWrite && d.mode == Opaque) depth(p) = z
         }
       }
 
-    /** A texel write. Only the indices 0 to 16,383 are stored; a larger one is ignored. */
+    /** A texel write; an index past the last texel writes nothing. */
     def texel(index: Int, rgb: Int): Unit =
-      if (index < Level0Texels) texture(index) = rgb
+      if (index < AllTexels) texture(index) = rgb
 
     def clear(c: Clear): Unit = {
       if (c.color) java.util.Arrays.fill(color(back), c.colorValue)

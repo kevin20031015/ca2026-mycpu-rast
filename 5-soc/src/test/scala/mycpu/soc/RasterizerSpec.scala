@@ -25,12 +25,14 @@ import scala.collection.mutable.ArrayBuffer
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   import Rasterizer.{
+    AllTexels,
     ChannelMax,
     ColorFracBits,
     DepthFracBits,
     DepthMax,
     Height,
-    Level0Texels,
+    Levels,
+    LevelStart,
     Pixels,
     TexSize,
     UvFracBits,
@@ -294,6 +296,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       b.draw.zTest.poke(d.zTest.B)
       b.draw.zWrite.poke(d.zWrite.B)
       b.draw.texture.poke(d.texture.B)
+      b.draw.filter.poke(d.filter.B)
       b.draw.uvShift.poke(d.tex.uvShift.U)
       pokeSetup(b.draw.setup, d.setup, d.z, d.color, d.tex)
     }
@@ -794,10 +797,154 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     }
   }
 
-  /** A random texture, seed 1. */
+  // ---- Milestone 5: levels of the texture, filtering and blending ----
+
+  /** Random texels for every level, seed 1. */
   private val randomTexels = {
     val rng = new scala.util.Random(1)
-    Seq.fill(Level0Texels)(rng.nextInt(1 << 24))
+    Seq.fill(AllTexels)(rng.nextInt(1 << 24))
+  }
+
+  behavior of "RasterCore levels and filtering (milestone 5)"
+
+  it should "show every texel of every level, each level drawn at its own size" in {
+    // 21,845 texels of random colors. A pixel of level l lies exactly on one texel, at
+    // (column, row) = its place in the picture
+    val texels = randomTexels
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      for (i <- 0 until AllTexels) {
+        upload(c, f, i, texels(i))
+      }
+      upload(c, f, AllTexels, 0x123456) // past the last texel: writes nothing
+      clear(c, f, Clear(color = true, depth = true))
+      for (t <- RasterCases.EveryTexel.flatten) {
+        draw(c, f, ready(t))
+      }
+      waitIdle(c)
+      swap(c, f)
+      compare(c, f, everyPixel, "every texel of every level")
+
+      var seen = 0
+      for (((x0, y0), level) <- RasterCases.LevelCorners.zipWithIndex) {
+        val size = TexSize >> level
+        for (row <- 0 until size) {
+          for (col <- 0 until size) {
+            val texel = channels(texels(LevelStart(level) + row * size + col))
+            val want  = pack(texel(0), texel(1), texel(2))
+            val p     = pixel(x0 + col, y0 + row)
+            val got   = f.color(f.front)(p)
+            assert(got == want, f"level $level, column $col, row $row: ${at(p)} is 0x$got%04x, want 0x$want%04x")
+            seen += 1
+          }
+        }
+      }
+      assert(seen == AllTexels)
+      info(s"$seen texels, each seen in its own pixel")
+    }
+  }
+
+  it should "take level l from 2^l texels per pixel on, whichever of the four slopes is the largest" in {
+    // Each level has one color, so the picture shows the level
+    val levelColors = Seq(0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff, 0xffffff, 0x808080)
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      for (level <- 0 until Levels) {
+        val size = TexSize >> level
+        for (i <- 0 until size * size) {
+          upload(c, f, LevelStart(level) + i, levelColors(level))
+        }
+      }
+      def check(what: String, triangles: Seq[Triangle], want: (Triangle, Int) => Int): Int = {
+        clear(c, f, Clear(color = true, depth = true))
+        triangles.foreach(t => draw(c, f, ready(t)))
+        waitIdle(c)
+        swap(c, f)
+        compare(c, f, everyPixel, what)
+        var pixels = 0
+        for (t <- triangles; p <- coverage(ready(t).setup)) {
+          val level = want(t, p)
+          val texel = channels(levelColors(level))
+          val color = pack(texel(0), texel(1), texel(2))
+          val got   = f.color(f.front)(p)
+          assert(got == color, f"$what: ${at(p)} is 0x$got%04x, want 0x$color%04x, level $level")
+          pixels += 1
+        }
+        pixels
+      }
+      for ((triangles, level) <- RasterCases.LevelPictures) {
+        for (t <- triangles; p <- coverage(ready(t).setup)) {
+          val d = ready(t)
+          assert(levelAt(d, p % Width, p / Width) == level, s"the model at ${at(p)}: not level $level")
+        }
+      }
+      val levelOf = RasterCases.LevelPictures.flatMap { case (triangles, level) => triangles.map(_ -> level) }.toMap
+      val pixels  = check("the scales of the levels", RasterCases.LevelPictures.flatMap(_._1), (t, _) => levelOf(t))
+      info(
+        s"${RasterCases.LevelScales.size} scales in 4 directions, $pixels pixels, each at the level worked out by hand"
+      )
+
+      // A floor: the level goes up with the distance
+      val counts = Array.fill(Levels)(0)
+      check(
+        "a filtered floor",
+        RasterCases.FilteredFloor,
+        (t, p) => {
+          val level = RasterOracle.level(RasterOracle.at(t, p).scale)
+          counts(level) += 1
+          level
+        }
+      )
+      assert(counts.count(_ > 0) >= 4, "the floor has at least four levels")
+      info(s"a floor in perspective: pixels at level 0 to 7: ${counts.mkString(", ")}")
+    }
+  }
+
+  it should "mix the four texels around the coordinates, also across the edge of the texture" in {
+    // Red of the texels at (column, row); all others are black
+    val reds =
+      Seq((0, 0) -> 0, (1, 0) -> 200, (0, 1) -> 100, (1, 1) -> 60, (127, 0) -> 240, (0, 127) -> 80, (127, 127) -> 40)
+    // u and v for the whole triangle, and the red worked out by hand. The center of texel 0 is at 0.5
+    val cases = Seq(
+      (0.5, 0.5, 0),    // on the center of (0,0)
+      (1.5, 0.5, 200),  // on the center of (1,0)
+      (1.0, 0.5, 100),  // halfway between them: (0 + 200) / 2
+      (0.75, 0.5, 50),  // a quarter of the way: 200 / 4
+      (0.5, 1.0, 50),   // halfway between (0,0) and (0,1): (0 + 100) / 2
+      (1.0, 1.0, 90),   // in the middle of four: (0 + 200 + 100 + 60) / 4
+      (0.0, 0.5, 120),  // halfway between column 127 and column 0: (240 + 0) / 2
+      (0.5, 0.0, 40),   // halfway between row 127 and row 0: (80 + 0) / 2
+      (0.0, 0.0, 90),   // the corner of the texture: (40 + 80 + 240 + 0) / 4
+      (128.0, 0.0, 90), // the same corner, one texture further
+      (1.25, 0.5, 150)  // three quarters of the way: 200 * 3 / 4
+    )
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      for (i <- 0 until AllTexels) {
+        upload(c, f, i, 0)
+      }
+      for (((col, row), red) <- reds) {
+        upload(c, f, row * TexSize + col, red << 16)
+      }
+      clear(c, f, Clear(color = true, depth = true, colorValue = 0x1234))
+      for (((u, v, red), k) <- cases.zipWithIndex) {
+        val corners = Seq(corner(24 * k + 2, 2), corner(24 * k + 2, 22), corner(24 * k + 22, 2))
+        val t       = flat(corners, 500, White).copy(texels = Seq.fill(3)((u, v)), texture = true, filter = true)
+        val d       = ready(t)
+        draw(c, f, d)
+        for (p <- coverage(d.setup)) {
+          val got = f.shadeAt(d, p % Width, p / Width)
+          assert(got == Seq(red, 0, 0), s"($u, $v): the model gives $got, want red $red")
+        }
+      }
+      waitIdle(c)
+      swap(c, f)
+      compare(c, f, everyPixel, "mixed texels")
+      info(s"${cases.size} positions worked out by hand")
+    }
   }
 
   /** Draws the triangles, 100 a frame, and compares every frame with the model. A frame draws over
@@ -807,7 +954,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     simulate(new RasterCore) { c =>
       init(c)
       val f = new Frame
-      for (i <- 0 until Level0Texels) {
+      for (i <- 0 until AllTexels) {
         upload(c, f, i, randomTexels(i))
       }
       clear(c, f, Clear(color = true, depth = true, colorValue = 0x0000, depthValue = DepthMax))

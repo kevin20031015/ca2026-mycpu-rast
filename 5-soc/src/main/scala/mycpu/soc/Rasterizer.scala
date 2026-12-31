@@ -43,17 +43,31 @@ object Rasterizer {
   val Opaque = 0
 
   /** The texture: 128 x 128 texels. A texel coordinate is 0 to 127 (7 bits). */
-  val TexSize      = 128
-  val TexBits      = 7
-  val Level0Texels = TexSize * TexSize // 16,384 texels
+  val TexSize = 128
+  val TexBits = 7
 
   /** A texel: R, G, B of 8 bits each (red in bits 23 to 16, green 15 to 8, blue 7 to 0). */
   val TexelBits = 24
 
-  /** A texel index is row * 128 + column. It has 15 bits, but only 0 to 16,383 are stored; a write to
-    * a larger one is ignored.
+  /** The texture comes in eight sizes, each half of the one before: level 0 is 128 x 128, level 7 is
+    * 1 x 1. Far away, a pixel covers many texels, so a smaller level is used (mipmapping).
     */
+  val Levels    = 8
+  val LevelBits = 3
+
+  /** The index of the first texel of each level: level 0 comes first, and each level is row by row. */
+  val LevelStart   = Seq(0, 16384, 20480, 21504, 21760, 21824, 21840, 21844)
+  val AllTexels    = 21845
   val TexIndexBits = 15
+
+  /** The texels lie in four memories, the banks: even or odd column, times even or odd row. So the
+    * four texels of any 2 x 2 square can be read in one cycle. This is where each level starts in a
+    * bank; the one texel of level 7 is in bank 0.
+    */
+  val Banks        = 4
+  val BankStart    = Seq(0, 4096, 5120, 5376, 5440, 5456, 5460, 5461)
+  val BankTexels   = 5462
+  val BankAddrBits = 13
 
   /** Fraction bits of a texel coordinate u or v. */
   val UvFracBits = 9
@@ -241,7 +255,7 @@ object RasterOp extends ChiselEnum {
 /** A triangle to draw, and how to test and write its depth and use the texture. */
 class RasterDraw extends Bundle {
 
-  /** Blend mode, 0 to 3. */
+  /** Blend mode, 0 to 3. It only chooses the depth rule. */
   val mode = UInt(2.W)
 
   /** Depth test on. When off, every pixel passes. */
@@ -252,6 +266,9 @@ class RasterDraw extends Bundle {
 
   /** Texturing on: the color is the texel times the Gouraud color. */
   val texture = Bool()
+
+  /** Mipmaps and bilinear filtering on. When off, the nearest texel of level 0 is used. */
+  val filter = Bool()
 
   /** The texel coordinates are u = S / Q * 2^uvShift and v = T / Q * 2^uvShift, in texels. */
   val uvShift = UInt(Rasterizer.UvShiftBits.W)
@@ -269,7 +286,7 @@ class RasterClear extends Bundle {
 
 /** One texel to write into the texture. */
 class RasterTexel extends Bundle {
-  val index = UInt(Rasterizer.TexIndexBits.W) // row * 128 + column
+  val index = UInt(Rasterizer.TexIndexBits.W) // 0 to 21,844; level 0 is row * 128 + column
   val rgb   = UInt(Rasterizer.TexelBits.W)
 }
 
@@ -295,17 +312,20 @@ class RasterPixel extends Bundle {
   val blue    = UInt(8.W)
   val s       = SInt(Rasterizer.PlaneBits.W)
   val t       = SInt(Rasterizer.PlaneBits.W)
+  val level   = UInt(Rasterizer.LevelBits.W) // of the texture; 0 when the filter is off
   val mode    = UInt(2.W)
   val zTest   = Bool()
   val zWrite  = Bool()
   val texture = Bool()
+  val filter  = Bool()
   val uvShift = UInt(Rasterizer.UvShiftBits.W)
 }
 
-/** Milestones 2 to 4: the buffers, the depth test, clear, swap, and the texture.
+/** Milestones 2 to 5: the buffers, the depth test, clear, swap, and the texture.
   *
   * Three on-chip buffers of 320 x 240 words of 16 bits: color buffers 0 and 1 (one is shown, the
-  * front; the other is drawn into, the back) and one depth buffer. One texture of 128 x 128 texels.
+  * front; the other is drawn into, the back) and one depth buffer. One texture of 128 x 128 texels,
+  * with its seven smaller levels.
   *
   * Commands:
   *   - Draw: the walker scans the triangle, one pixel of the box per cycle. Each pixel takes six
@@ -339,7 +359,9 @@ class RasterCore extends Module {
   val depthMem  = SyncReadMem(Pixels, UInt(DepthBits.W))
   val colorMem0 = SyncReadMem(Pixels, UInt(ColorBits.W))
   val colorMem1 = SyncReadMem(Pixels, UInt(ColorBits.W))
-  val texMem    = SyncReadMem(Level0Texels, UInt(TexelBits.W)) // row * 128 + column
+  // The texture; bank b has the texels whose column is odd when bit 0 of b is 1, and whose row is odd
+  // when bit 1 of b is 1
+  val texMem = Seq.fill(Banks)(SyncReadMem(BankTexels, UInt(TexelBits.W)))
 
   val front       = RegInit(0.U(1.W)) // which color buffer is shown: 0 or 1
   val frameCount  = RegInit(0.U(32.W))
@@ -350,7 +372,12 @@ class RasterCore extends Module {
   val zTest   = Reg(Bool())
   val zWrite  = Reg(Bool())
   val texture = Reg(Bool())
+  val filter  = Reg(Bool())
   val uvShift = Reg(UInt(UvShiftBits.W))
+  // Its texture planes, for their steps
+  val planeS = Reg(new RasterPlane)
+  val planeT = Reg(new RasterPlane)
+  val planeQ = Reg(new RasterPlane)
 
   // The clear in progress
   val clearing = RegInit(false.B)
@@ -369,6 +396,14 @@ class RasterCore extends Module {
   val pixel5 = Reg(new RasterPixel)
   val pixel6 = Reg(new RasterPixel)
 
+  /** The address in its bank of the texel at column `col` and row `row` of a level. */
+  def bankAddress(level: UInt, col: UInt, row: UInt): UInt = {
+    val start = VecInit(BankStart.map(_.U(BankAddrBits.W)))(level)
+    // A bank has 2^(6 - level) texels of each row. In level 7 the shift is wrong, but row / 2 is 0
+    val rows = row(TexBits - 1, 1) << (6.U - level)
+    (start + rows + col(TexBits - 1, 1))(BankAddrBits - 1, 0)
+  }
+
   // ---- Commands ----
 
   // The walker is free, no clear runs and no swap waits
@@ -381,6 +416,12 @@ class RasterCore extends Module {
   val canTake = Mux(cmd.op === RasterOp.Draw, idle, idle && drained)
   io.cmd.ready := canTake
 
+  // The level of a new texel: how many levels after level 0 start at or before its index
+  val texelLevel  = PopCount((1 until Levels).map(l => cmd.texel.index >= LevelStart(l).U))
+  val texelOffset = cmd.texel.index - VecInit(LevelStart.map(_.U(TexIndexBits.W)))(texelLevel) // in its level
+  val texelRow = (texelOffset >> (7.U - texelLevel))(TexBits - 1, 0) // a row has 2^(7 - level) texels
+  val texelCol = texelOffset(TexBits - 1, 0) & (127.U >> texelLevel)
+
   // A Draw goes straight to the walker
   walker.io.setup.valid := io.cmd.valid && canTake && cmd.op === RasterOp.Draw
   walker.io.setup.bits  := cmd.draw.setup
@@ -391,7 +432,11 @@ class RasterCore extends Module {
       zTest   := cmd.draw.zTest
       zWrite  := cmd.draw.zWrite
       texture := cmd.draw.texture
+      filter  := cmd.draw.filter
       uvShift := cmd.draw.uvShift
+      planeS  := cmd.draw.setup.s
+      planeT  := cmd.draw.setup.t
+      planeQ  := cmd.draw.setup.q
     }.elsewhen(cmd.op === RasterOp.Clear) {
       clear    := cmd.clear
       clearing := cmd.clear.color || cmd.clear.depth // a clear of nothing ends at once
@@ -399,9 +444,13 @@ class RasterCore extends Module {
     }.elsewhen(cmd.op === RasterOp.Swap) {
       swapPending := true.B
     }.elsewhen(cmd.op === RasterOp.Texel) {
-      // Only the indices 0 to 16,383 are stored
-      when(cmd.texel.index < Level0Texels.U) {
-        texMem.write(cmd.texel.index(13, 0), cmd.texel.rgb)
+      // An index past the last texel writes nothing
+      when(cmd.texel.index < AllTexels.U) {
+        for (b <- 0 until Banks) {
+          when(b.U === Cat(texelRow(0), texelCol(0))) {
+            texMem(b).write(bankAddress(texelLevel, texelCol, texelRow), cmd.texel.rgb)
+          }
+        }
       }
     }
   }
@@ -434,6 +483,22 @@ class RasterCore extends Module {
     Mux(whole < 0.S, 0.U, Mux(whole > ChannelMax.S, ChannelMax.U, whole(7, 0)))
   }
 
+  // The level of the texture. One pixel to the right, u changes by about
+  //   (S.stepX * Q - S * Q.stepX) / Q^2 * 2^uvShift
+  // texels; v, and one row down, are alike. The largest of the four chooses the level: level l from
+  // 2^l texels on. Both sides are multiplied by Q^2, so nothing is divided or rounded. The driver
+  // must scale S, T and Q so that their steps fit in 32 bits
+  def slope(value: SInt, step: SInt, qStep: SInt): UInt =
+    (step * frag.bits.q -& value * qStep).abs.asUInt
+
+  def larger(a: UInt, b: UInt): UInt = Mux(a > b, a, b)
+
+  val slopeX    = larger(slope(frag.bits.s, planeS.stepX, planeQ.stepX), slope(frag.bits.t, planeT.stepX, planeQ.stepX))
+  val slopeY    = larger(slope(frag.bits.s, planeS.stepY, planeQ.stepY), slope(frag.bits.t, planeT.stepY, planeQ.stepY))
+  val slopeMost = larger(slopeX, slopeY) << uvShift
+  val qSquare   = (frag.bits.q * frag.bits.q).asUInt
+  val level     = PopCount((1 until Levels).map(l => slopeMost >= (qSquare << l)))
+
   val pixel1 = Wire(new RasterPixel)
   pixel1.addr    := (frag.bits.y * Width.U + frag.bits.x)(AddrBits - 1, 0) // y * 320 + x
   pixel1.depth   := toDepth(frag.bits.z)
@@ -442,10 +507,12 @@ class RasterCore extends Module {
   pixel1.blue    := toChannel(frag.bits.color(2))
   pixel1.s       := frag.bits.s
   pixel1.t       := frag.bits.t
+  pixel1.level   := Mux(filter, level, 0.U)
   pixel1.mode    := mode
   pixel1.zTest   := zTest
   pixel1.zWrite  := zWrite
   pixel1.texture := texture
+  pixel1.filter  := filter
   pixel1.uvShift := uvShift
 
   // Q is at least 1 in a real triangle; 0 and below count as 1
@@ -463,12 +530,12 @@ class RasterCore extends Module {
   valid5 := valid4
   pixel5 := pixel4
 
-  // ---- Step 5: the texel coordinates; read the texel and the stored depth ----
+  // ---- Step 5: the texel coordinates; read the texels and the stored depth ----
 
   // The reciprocal of this pixel's Q is here: 1/Q is about y / 2^(17 + e). In texels with 9
   // fraction bits, u = S / Q * 2^uvShift * 2^9 = S * y * 2^uvShift / 2^(8 + e). It is computed as
   // (S * y * 2^23) / 2^(31 + e - uvShift), so that the right shift is never negative (uvShift is at
-  // most 31). The right shift of a signed number rounds down
+  // most 31). The right shift of a signed number rounds down.
   // `Recip` rounds y down, so that 1/1 comes out as 131,071 / 131,072. With 1 more it is exactly 1,
   // and a picture drawn without perspective (Q the same power of 2 everywhere) gets exact coordinates
   val y    = (recip.io.y +& 1.U).zext // positive
@@ -477,24 +544,73 @@ class RasterCore extends Module {
   val vAll = ((pixel5.t * y) << 23) >> down
 
   // Keep 7 integer bits and 9 fraction bits: dropping the higher bits wraps the coordinate to 0 to
-  // 127 (GL_REPEAT). The pixel takes the texel that the coordinate falls in (nearest)
-  val u        = uAll(15, 0)
-  val v        = vAll(15, 0)
-  val texIndex = Cat(v(15, 9), u(15, 9)) // row * 128 + column
+  // 127 (GL_REPEAT)
+  val u = uAll(15, 0)
+  val v = vAll(15, 0)
 
-  val texel6  = texMem.read(texIndex, valid5) // arrives in the next cycle
+  // The four texels to read. With the filter off, only `left`, `top` counts. With it on, a texel is a
+  // point at its center, 0.5: the integer part of u - 0.5 is the texel to the left, and the fraction
+  // says how far u is on its way to the texel to the right
+  val half    = Mux(pixel5.filter, 256.U, 0.U)       // 0.5, with 9 fraction bits
+  val uFrom   = ((u >> pixel5.level) - half)(15, 0)
+  val vFrom   = ((v >> pixel5.level) - half)(15, 0)
+  val last    = 127.U(TexBits.W) >> pixel5.level     // the last column and row of the level
+  val left    = uFrom(15, 9) & last
+  val right   = (uFrom(15, 9) + 1.U) & last          // after the last column comes column 0 again
+  val top     = vFrom(15, 9) & last
+  val bottom  = (vFrom(15, 9) + 1.U) & last
+  val toRight = Mux(pixel5.filter, uFrom(8, 0), 0.U) // 0 to 511, out of 512
+  val toBelow = Mux(pixel5.filter, vFrom(8, 0), 0.U)
+
+  // Of two columns next to each other, one is even and one is odd, and the same for the rows, so each
+  // bank has one of the four texels
+  val texel6 = Wire(Vec(Banks, UInt(TexelBits.W))) // arrive in the next cycle
+  for (b <- 0 until Banks) {
+    val col = Mux(left(0) === (b & 1).U, left, right)
+    val row = Mux(top(0) === (b >> 1).U, top, bottom)
+    texel6(b) := texMem(b).read(bankAddress(pixel5.level, col, row), valid5)
+  }
+
+  // The depth that is there now. It is read one cycle before this pixel writes, and there is a free
+  // cycle between two triangles, so a triangle always sees what the one before wrote
   val stored6 = depthMem.read(pixel5.addr, valid5)
 
   valid6 := valid5
   pixel6 := pixel5
+  // For step 6: which bank has which texel, and the fractions
+  val leftOdd6   = RegNext(left(0))
+  val rightOdd6  = RegNext(right(0))
+  val topOdd6    = RegNext(top(0))
+  val bottomOdd6 = RegNext(bottom(0))
+  val toRight6   = RegNext(toRight)
+  val toBelow6   = RegNext(toBelow)
 
   // ---- Step 6: the color, the depth test, and the writes ----
 
-  // Texturing multiplies each channel of the texel by the Gouraud channel: texel * color / 255,
-  // rounded down (255 keeps the texel as it is)
-  val red   = Mux(pixel6.texture, (texel6(23, 16) * pixel6.red) / 255.U, pixel6.red)
-  val green = Mux(pixel6.texture, (texel6(15, 8) * pixel6.green) / 255.U, pixel6.green)
-  val blue  = Mux(pixel6.texture, (texel6(7, 0) * pixel6.blue) / 255.U, pixel6.blue)
+  val topLeft     = texel6(Cat(topOdd6, leftOdd6))
+  val topRight    = texel6(Cat(topOdd6, rightOdd6))
+  val bottomLeft  = texel6(Cat(bottomOdd6, leftOdd6))
+  val bottomRight = texel6(Cat(bottomOdd6, rightOdd6))
+
+  /** One channel (its top bit is `hi`) of the mix; the four weights add up to 512 * 512. */
+  def mix(hi: Int): UInt = {
+    val toLeft  = 512.U - toRight6
+    val toAbove = 512.U - toBelow6
+    val sum     =
+      topLeft(hi, hi - 7) * toLeft * toAbove +
+        topRight(hi, hi - 7) * toRight6 * toAbove +
+        bottomLeft(hi, hi - 7) * toLeft * toBelow6 +
+        bottomRight(hi, hi - 7) * toRight6 * toBelow6
+    (sum >> 18)(7, 0)
+  }
+
+  /** a * b / 255, rounded down: `a` when b is 255, and 0 when b is 0. */
+  def times(a: UInt, b: UInt): UInt = ((a * b) / 255.U)(7, 0)
+
+  val red   = Mux(pixel6.texture, times(mix(23), pixel6.red), pixel6.red)
+  val green = Mux(pixel6.texture, times(mix(15), pixel6.green), pixel6.green)
+  val blue  = Mux(pixel6.texture, times(mix(7), pixel6.blue), pixel6.blue)
+
   // RGB565: the top 5 bits of red, 6 of green, 5 of blue
   val color = Cat(red(7, 3), green(7, 2), blue(7, 3))
 

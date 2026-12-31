@@ -14,8 +14,11 @@ object RasterOracle {
   private val Width  = 320
   private val Height = 240
 
-  /** The exact values at the center of a pixel: `p` is y * 320 + x, `u` and `v` are in texels. */
-  final case class Pixel(p: Int, depth: Double, color: Seq[Double], u: Double, v: Double)
+  /** The exact values at the center of a pixel: `p` is y * 320 + x, `u` and `v` are in texels, and
+    * `scale` is how many texels u or v moves, at most, from this pixel to the next one to the right or
+    * below.
+    */
+  final case class Pixel(p: Int, depth: Double, color: Seq[Double], u: Double, v: Double, scale: Double)
 
   /** Twice the area of the triangle a, b, p, in (1/32 pixel)^2: positive when p is on one side of the
     * line from a to b, negative on the other side, and 0 on the line.
@@ -81,15 +84,54 @@ object RasterOracle {
     def average(values: Seq[Double]): Double =
       (weights(0) * values(0) + weights(1) * values(1) + weights(2) * values(2)) / area
 
+    // How much that average changes one pixel (32 units) to the right, or one pixel down
+    def right(values: Seq[Double]): Double =
+      -32.0 * ((c._2 - b._2) * values(0) + (a._2 - c._2) * values(1) + (b._2 - a._2) * values(2)) / area
+    def down(values: Seq[Double]): Double =
+      32.0 * ((c._1 - b._1) * values(0) + (a._1 - c._1) * values(1) + (b._1 - a._1) * values(2)) / area
+
     val overW = Seq(1 / t.ws(0), 1 / t.ws(1), 1 / t.ws(2))
+    val sw    = Seq(0, 1, 2).map(i => t.texels(i)._1 * overW(i))
+    val tw    = Seq(0, 1, 2).map(i => t.texels(i)._2 * overW(i))
     val q     = average(overW)
-    Pixel(
-      p,
-      average(t.depths),
-      Seq(0, 1, 2).map(k => average(t.colors.map(_(k)))),
-      average(Seq(0, 1, 2).map(i => t.texels(i)._1 * overW(i))) / q,
-      average(Seq(0, 1, 2).map(i => t.texels(i)._2 * overW(i))) / q
+    val u     = average(sw) / q
+    val v     = average(tw) / q
+    // The slope of u = sw / q is (slope of sw - u * slope of q) / q
+    val moves = Seq(
+      (right(sw) - u * right(overW)) / q,
+      (down(sw) - u * down(overW)) / q,
+      (right(tw) - v * right(overW)) / q,
+      (down(tw) - v * down(overW)) / q
     )
+    Pixel(p, average(t.depths), Seq(0, 1, 2).map(k => average(t.colors.map(_(k)))), u, v, moves.map(math.abs(_)).max)
+  }
+
+  /** The level of the texture for a pixel: how many times `scale` can be halved and still be 1 or
+    * more, from 0 to 7.
+    */
+  def level(scale: Double): Int = {
+    var level = 0
+    var rest  = scale
+    while (level < 7 && rest >= 2) {
+      rest = rest / 2
+      level += 1
+    }
+    level
+  }
+
+  /** The exact mix of the four texels around (u, v) in a level, for one channel. `texel(col, row)`
+    * gives the channel of a texel of that level, and `size` is the width of the level.
+    */
+  def mixed(u: Double, v: Double, level: Int, size: Int, texel: (Int, Int) => Double): Double = {
+    // In texels of this level, from the center of the first texel
+    val x                          = u / math.pow(2, level) - 0.5
+    val y                          = v / math.pow(2, level) - 0.5
+    val col                        = math.floor(x).toInt
+    val row                        = math.floor(y).toInt
+    def at(c: Int, r: Int): Double = texel(Math.floorMod(c, size), Math.floorMod(r, size))
+    val above                      = at(col, row) + (x - col) * (at(col + 1, row) - at(col, row))
+    val below                      = at(col, row + 1) + (x - col) * (at(col + 1, row + 1) - at(col, row + 1))
+    above + (y - row) * (below - above)
   }
 
   /** An exact value as it is stored: rounded down, and kept within 0 to `max`. */
