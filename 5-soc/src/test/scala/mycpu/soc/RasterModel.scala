@@ -184,7 +184,7 @@ object RasterModel {
     var d = q
     if (d <= 0) d = 1
     val (y, e) = recip(d)
-    val all    = ((BigInt(st) * BigInt(y)) << 23) >> (31 + e - uvShift)
+    val all    = ((BigInt(st) * BigInt(y + 1)) << 23) >> (31 + e - uvShift) // y is rounded down: 1 more
     (all & ((1 << (TexBits + UvFracBits)) - 1)).toInt
   }
 

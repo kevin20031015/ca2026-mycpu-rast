@@ -469,7 +469,9 @@ class RasterCore extends Module {
   // fraction bits, u = S / Q * 2^uvShift * 2^9 = S * y * 2^uvShift / 2^(8 + e). It is computed as
   // (S * y * 2^23) / 2^(31 + e - uvShift), so that the right shift is never negative (uvShift is at
   // most 31). The right shift of a signed number rounds down
-  val y    = Cat(0.U(1.W), recip.io.y).asSInt // positive
+  // `Recip` rounds y down, so that 1/1 comes out as 131,071 / 131,072. With 1 more it is exactly 1,
+  // and a picture drawn without perspective (Q the same power of 2 everywhere) gets exact coordinates
+  val y    = (recip.io.y +& 1.U).zext // positive
   val down = 31.U +& recip.io.e - pixel5.uvShift
   val uAll = ((pixel5.s * y) << 23) >> down
   val vAll = ((pixel5.t * y) << 23) >> down
