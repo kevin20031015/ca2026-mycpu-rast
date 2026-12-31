@@ -1,0 +1,42 @@
+$ sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RasterizerSpec"
+[info] RasterizerSpec:
+[info] The M1 vectors (v0.3)
+[info] - should give shared edges to exactly one of the two triangles
+[info] - should come out of the setup of the model, which skips the degenerate and off-screen triangles
+[info] RasterWalker
+[info] - should cover the pixels of the model in scan order, one pixel per cycle
+[info] - should hold a fragment that is not taken, and lose or repeat none
+[info] RasterCore
+[info] - should clear the back buffer, show it only after a swap and a vertical blank, and count frames
+[info] - should keep the nearer pixel whatever the order of drawing
+[info] - should take the next triangle while the pixels before it are on their way, and make the other commands wait for them
+[info] - should follow the depth rule of each mode on ties, write depth only when allowed, and clamp colors
+[info] - should shade flat colors exactly, and gradients and negative slopes within one step of exact interpolation
+[info] RasterCore texturing (milestone 4)
+[info] - should take the nearest texel, and wrap texel coordinates below 0 and from 128 on (GL_REPEAT)
+[info] - should take the texel of the exact perspective-correct coordinates, away from texel edges
+[info]   + 45600 pixels, 39096 away from texel edges; coordinates within 0.0095 texels of exact; straight interpolation would take another column at 45073
+[info] - should multiply the texel by the Gouraud color, and leave the texture out when texturing is off
+[info] RasterCore on random triangles
+[info] - should match the model on 1,000 random triangles, seed 1
+[info]   + 1000 triangles, 496963 covered pixels
+[info] - should match the model on 200 triangles whose planes are random numbers
+[info]   + 200 triangles, 93882 covered pixels
+[info] Run completed in 6 minutes, 22 seconds.
+[info] Total number of tests run: 14
+[info] Suites: completed 1, aborted 0
+[info] Tests: succeeded 14, failed 0, canceled 0, ignored 0, pending 0
+[info] All tests passed.
+real	6m39.567s
+
+$ sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RecipSpec"
+[info] RecipSpec:
+[info] Recip
+[info] - should match the model on every input below 2^16, the powers of two and their neighbors, and random inputs
+[info]   + 1065633 inputs (65,536 below 2^16, 97 powers of two and neighbors, 1000000 random), 0 mismatches; largest relative error 1.61e-05
+[info] Run completed in 3 minutes, 49 seconds.
+[info] Total number of tests run: 1
+[info] Suites: completed 1, aborted 0
+[info] Tests: succeeded 1, failed 0, canceled 0, ignored 0, pending 0
+[info] All tests passed.
+real	3m55.225s

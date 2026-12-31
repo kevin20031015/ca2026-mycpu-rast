@@ -142,3 +142,57 @@ Result: 13 of 13 passed (5 min 14 s).
 
 Directed cases: texture wrapping (coordinates below 0 and from 128 on), perspective against exact
 coordinates, the texel times the Gouraud color, and texel writes in order with triangles.
+
+## Milestones 1 to 4 against an independent oracle
+
+`RasterOracle` in `5-soc/src/test/scala/mycpu/soc/RasterOracle.scala` computes the covered pixels, the
+depth, the color and the texture coordinates of a triangle from its vertices alone, without any code
+of the model. The triangles of the tests are now in `RasterCases.scala`, used by the hardware tests
+and by the oracle.
+
+```
+sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RasterOracleSpec"
+```
+
+Result: 4 of 4 passed (18 s). The full output, with one line per directed case, is in
+`results/model-oracle.log`.
+
+```
+[info] - should cover the same pixels as the oracle on the 12 triangles of the vector file
+[info] - should agree with the oracle on every directed case
+[info] - should agree with the oracle on 1,000 random triangles, seed 1
+[info]   + 1215 triangles (215 skipped), 496963 pixels, coverage equal; largest differences: depth 1 (at 1120 pixels), color 1 (in 251 channels), texel 0.0062
+[info] - should draw every pixel on a shared edge exactly once, on 1,000 random pairs, seed 2
+[info]   + 1000 pairs, 905124 pixels, coverage equal; pixel centers exactly on the shared edge: 0 in the 500 pairs with a random edge, 8007 in the 500 with an edge through pixel centers; 0 holes, 0 drawn twice
+[info] Tests: succeeded 4, failed 0, canceled 0, ignored 0, pending 0
+```
+
+The random triangles of `RasterizerSpec` changed: all 1,000 now come from vertices, and planes of
+random numbers, which leave every range and wrap around, are a test of their own. The oracle has
+nothing to say about those.
+
+```
+sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RasterizerSpec"
+```
+
+Result: 14 of 14 passed (6 min 40 s). The full output is in `results/rasterizer-tests.log`, with that of
+`RecipSpec` (1 of 1 passed, 1,065,633 inputs, 0 mismatches).
+
+```
+[info] RasterCore on random triangles
+[info] - should match the model on 1,000 random triangles, seed 1
+[info]   + 1000 triangles, 496963 covered pixels
+[info] - should match the model on 200 triangles whose planes are random numbers
+[info]   + 200 triangles, 93882 covered pixels
+[info] Tests: succeeded 14, failed 0, canceled 0, ignored 0, pending 0
+```
+
+Two things the oracle showed:
+
+- In 500 random pairs of triangles with a common edge, no pixel center lies exactly on that edge, so
+  they do not test the fill rule. Another 500 pairs have an edge through pixel centers: 8,007 of
+  them, each drawn exactly once.
+- With a depth ratio of 1,024 in one triangle over the whole screen, the texture coordinates stay
+  within 0.0063 texels of the exact ones.
+
+Directed cases: the triangles of the vector file (coverage only) and of `RasterCases.Directed`, which has a floor from w = 1 to w = 1024.

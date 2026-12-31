@@ -1,0 +1,43 @@
+$ sbt -batch -Dmycpu.build=build "soc/testOnly mycpu.soc.RasterOracleSpec"
+[info] RasterOracleSpec:
+[info] RasterModel, checked by RasterOracle
+[info] - should cover the same pixels as the oracle on the 12 triangles of the vector file
+[info]   + ID 1: 780 pixels, equal
+[info]   + ID 2: 820 pixels, equal
+[info]   + ID 3: 780 pixels, equal
+[info]   + ID 4: 820 pixels, equal
+[info]   + ID 5: 1 pixels, equal
+[info]   + ID 6: 0 pixels, equal
+[info]   + ID 7: 0 pixels, equal
+[info]   + ID 8: 2 pixels, equal
+[info]   + ID 9: 1 pixels, equal
+[info]   + ID 10: 38147 pixels, equal
+[info]   + ID 11: 38653 pixels, equal
+[info]   + ID 12: 0 pixels, equal
+[info] - should agree with the oracle on every directed case
+[info]   + a near and a far triangle: 2 triangles, 39180 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + a sliver between pixel centers: 1 triangles, 0 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + a shared edge: 2 triangles, 1600 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + a start on the last pixel: 2 triangles, 875 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + depth ties, nearer and farther: 3 triangles, 2340 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + crossing depths: 1 triangles, 780 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + colors out of range: 1 triangles, 780 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + flat colors: 8 triangles, 5040 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + a gradient over the whole screen: 2 triangles, 76800 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + negative slopes: 1 triangles, 16110 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 1 (in 386 channels), texel 0.0000
+[info]   + steep colors: 1 triangles, 442 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0000
+[info]   + texture wrapping, 1 per pixel: 2 triangles, 76800 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0059
+[info]   + texture wrapping, 2 per pixel: 2 triangles, 76800 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0047
+[info]   + a floor in perspective: 2 triangles, 45600 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0095
+[info]   + a floor from near to far: 2 triangles, 76800 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 0 (in 0 channels), texel 0.0063
+[info]   + a shaded texture: 1 triangles, 26100 pixels, coverage equal; largest differences: depth 0 (at 0 pixels), color 1 (in 33 channels), texel 0.0044
+[info] - should agree with the oracle on 1,000 random triangles, seed 1
+[info]   + 1215 triangles (215 skipped), 496963 pixels, coverage equal; largest differences: depth 1 (at 1120 pixels), color 1 (in 251 channels), texel 0.0062
+[info] - should draw every pixel on a shared edge exactly once, on 1,000 random pairs, seed 2
+[info]   + 1000 pairs, 905124 pixels, coverage equal; pixel centers exactly on the shared edge: 0 in the 500 pairs with a random edge, 8007 in the 500 with an edge through pixel centers; 0 holes, 0 drawn twice
+[info] Run completed in 9 seconds, 326 milliseconds.
+[info] Total number of tests run: 4
+[info] Suites: completed 1, aborted 0
+[info] Tests: succeeded 4, failed 0, canceled 0, ignored 0, pending 0
+[info] All tests passed.
+real	0m18.422s
