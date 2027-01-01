@@ -22,6 +22,9 @@ import scala.collection.mutable.ArrayBuffer
   * Milestone 4: perspective-correct texturing with the nearest texel: the texel each pixel takes,
   * against the exact coordinates ([[RasterOracle.at]]), texture wrapping, the texel times the Gouraud
   * color, and the order of texel writes and triangles.
+  *
+  * Milestone 5: every texel of every level at its own size, the level each pixel takes, the mix of
+  * four texels, the four blend modes, and a triangle blended over the one just before it.
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   import Rasterizer.{
@@ -1054,6 +1057,11 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     val draws = RasterCases.random(1000).flatMap(drawOf(_))
     assert(draws.size == 1000)
     drawFrames(draws)
+  }
+
+  it should "match the model on 300 thin triangles, seed 4, with the filter on and off" in {
+    val thin = RasterCases.thin(300) ++ Seq(RasterCases.ThinNearest, RasterCases.StepRoundsUp)
+    drawFrames(thin.flatMap(drawOf(_)) ++ thin.map(_.copy(filter = false)).flatMap(drawOf(_)))
   }
 
   it should "match the model on 200 triangles whose planes are random numbers" in {

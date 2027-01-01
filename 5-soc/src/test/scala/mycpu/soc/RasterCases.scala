@@ -254,6 +254,33 @@ object RasterCases {
   val FilteredFloor     = Floor.map(_.copy(filter = true))
   val FilteredDeepFloor = DeepFloor.map(_.copy(filter = true))
 
+  /** A thin triangle with the nearest texel. Its S, T and Q change by more in one pixel than from
+    * vertex to vertex. Scaled down until those steps fit in 32 bits, its coordinates would be up to
+    * 0.39 texels off; without the filter the steps need not fit ([[RasterModel.texPlanes]]).
+    */
+  val ThinNearest = Triangle(
+    Seq((8, 37), (251, 136), (187, 110)).map { case (x, y) => (32L * x + 16, 32L * y + 16) },
+    Seq.fill(3)(500.0),
+    Seq.fill(3)(White),
+    Seq((256.0, 200.0), (256.0, 100.0), (100.0, 256.0)),
+    Seq(256.0, 1.0, 1024.0),
+    texture = true
+  )
+
+  /** A filtered triangle whose Q changes by 4 from row to row, which comes out as 3.999999999999999 in
+    * floating point. Times 2^29 that is just below 2^31, but it rounds up to 2^31, which does not fit
+    * in 32 bits: the hardware would see -2^31, and take level 6 at a pixel of level 7.
+    */
+  val StepRoundsUp = Triangle(
+    Seq((456L, 624L), (968L, 624L), (584L, 628L)),
+    Seq.fill(3)(500.0),
+    Seq.fill(3)(White),
+    Seq((0.0, 16.0), (32.0, 128.0), (16.0, 16.0)),
+    Seq(5.0, 3.0, 3.0),
+    texture = true,
+    filter = true
+  )
+
   /** Every directed case, with its name. */
   val Directed: Seq[(String, Seq[Triangle])] = Seq(
     "a near and a far triangle"        -> Seq(Near, Far),
@@ -275,7 +302,9 @@ object RasterCases {
     "the scales of the levels"         -> LevelPictures.flatMap(_._1),
     "each level at its own size"       -> EveryTexel.flatten,
     "a filtered floor"                 -> FilteredFloor,
-    "a filtered floor, near to far"    -> FilteredDeepFloor
+    "a filtered floor, near to far"    -> FilteredDeepFloor,
+    "a thin triangle, nearest texel"   -> Seq(ThinNearest),
+    "a step that rounds up to 2^31"    -> Seq(StepRoundsUp)
   )
 
   // ---- Random cases ----
@@ -307,6 +336,34 @@ object RasterCases {
       )
       all += t
       if (RasterModel.setup(t.vertices).isDefined) drawn += 1
+    }
+    all.toSeq
+  }
+
+  /** Thin triangles from seed 4: long, and mostly less than a pixel wide, with a texture that changes a
+    * lot from one side to the other. `count` of them have a scan range.
+    */
+  def thin(count: Int): Seq[Triangle] = {
+    val rng = new scala.util.Random(4)
+    val all = ArrayBuffer[Triangle]()
+    while (all.size < count) {
+      def point(): (Long, Long) = (rng.between(0L, Width * 32L), rng.between(0L, Height * 32L))
+      val a                     = point()
+      val b                     = point()
+      // The third vertex: a point on the edge from a to b, moved by up to 12/32 pixel in x and y
+      val along = rng.nextDouble()
+      val cx    = (a._1 + (b._1 - a._1) * along).toLong + rng.between(-12, 13)
+      val cy    = (a._2 + (b._2 - a._2) * along).toLong + rng.between(-12, 13)
+      val t     = Triangle(
+        Seq(a, b, (cx, cy)),
+        Seq.fill(3)(rng.between(0.0, DepthMax.toDouble)),
+        Seq.fill(3)(Seq.fill(3)(rng.between(0.0, ChannelMax + 1.0))),
+        Seq.fill(3)((rng.between(-300.0, 300.0), rng.between(-300.0, 300.0))),
+        Seq.fill(3)(rng.between(1.0, 20.0)),
+        texture = true,
+        filter = true
+      )
+      if (RasterModel.setup(t.vertices).isDefined) all += t
     }
     all.toSeq
   }

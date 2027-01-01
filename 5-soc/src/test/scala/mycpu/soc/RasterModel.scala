@@ -147,10 +147,12 @@ object RasterModel {
     * to the nearest 2^-`frac` and wrapped to 32 bits.
     */
   def planeThrough(vertices: Seq[(Long, Long)], vs: Seq[Double], s: Setup, frac: Int): Plane = {
-    val (v, dx, dy)            = exactPlane(vertices, vs, s.xmin, s.ymin)
-    def fixed(t: Double): Long = wrap32(math.round(t * (1L << frac)))
-    Plane(fixed(v), fixed(dx), fixed(dy))
+    val (v, dx, dy) = exactPlane(vertices, vs, s.xmin, s.ymin)
+    Plane(wrap32(fixed(v, frac)), wrap32(fixed(dx, frac)), wrap32(fixed(dy, frac)))
   }
+
+  /** `v` * 2^`frac`, rounded to the nearest whole number. */
+  private def fixed(v: Double, frac: Int): Long = math.round(math.scalb(v, frac))
 
   /** A z plane through the vertices with depths `zs` (0 to 65535). */
   def zPlane(vertices: Seq[(Long, Long)], zs: Seq[Double], s: Setup): Plane =
@@ -212,8 +214,19 @@ object RasterModel {
     * q = 1/w over the smallest 1/w of the three, so q is 1 or more. Q is q * 2^kq, and S, T are
     * s * q * 2^ks, t * q * 2^ks, where kq and ks are the largest that keep every vertex value below
     * 2^30, with ks at most kq. Then S / Q = s / 2^(kq - ks), and uvShift = kq - ks.
+    *
+    * With `filter`, the steps, rounded to whole numbers, must fit in 32 bits too. This matters in a
+    * thin triangle, where a value changes by more in one pixel than from vertex to vertex. Stepping
+    * may wrap around, but the level of the texture ([[levelAt]]) needs the true step. Without the
+    * filter the level is always 0, and a smaller scale would only make the coordinates less exact.
     */
-  def texPlanes(vertices: Seq[(Long, Long)], sts: Seq[(Double, Double)], ws: Seq[Double], s: Setup): TexPlanes = {
+  def texPlanes(
+      vertices: Seq[(Long, Long)],
+      sts: Seq[(Double, Double)],
+      ws: Seq[Double],
+      s: Setup,
+      filter: Boolean
+  ): TexPlanes = {
     val qs       = new Array[Double](3)
     val ss       = new Array[Double](3)
     val ts       = new Array[Double](3)
@@ -221,19 +234,25 @@ object RasterModel {
     for (i <- 0 until 3) {
       smallest = math.min(smallest, 1.0 / ws(i))
     }
-    var qBits  = 0
-    var stBits = -1000
     for (i <- 0 until 3) {
       qs(i) = (1.0 / ws(i)) / smallest
       ss(i) = sts(i)._1 * qs(i)
       ts(i) = sts(i)._2 * qs(i)
-      qBits = math.max(qBits, bitsOf(qs(i)))
-      if (ss(i) != 0) stBits = math.max(stBits, bitsOf(ss(i)))
-      if (ts(i) != 0) stBits = math.max(stBits, bitsOf(ts(i)))
     }
-    val kq = 30 - qBits
-    val ks = math.min(kq, 30 - stBits)
-    require(ks >= 0 && kq - ks <= 31, s"texture coordinates $sts too large")
+    // The largest scale for the plane with the vertex values `vs`
+    def scaleOf(vs: Seq[Double]): Int = {
+      var k = 30 - vs.map(bitsOf(_)).max
+      if (filter) {
+        val (_, stepX, stepY) = exactPlane(vertices, vs, s.xmin, s.ymin)
+        while (!fits32(fixed(stepX, k)) || !fits32(fixed(stepY, k))) {
+          k -= 1
+        }
+      }
+      k
+    }
+    val kq = scaleOf(qs.toSeq)
+    val ks = math.min(kq, math.min(scaleOf(ss.toSeq), scaleOf(ts.toSeq)))
+    require(kq - ks <= 31, s"texture coordinates $sts too large")
     TexPlanes(
       planeThrough(vertices, ss.toSeq, s, ks),
       planeThrough(vertices, ts.toSeq, s, ks),
@@ -279,7 +298,7 @@ object RasterModel {
         t.mode,
         t.zTest,
         t.zWrite,
-        texPlanes(t.vertices, t.texels, t.ws, s),
+        texPlanes(t.vertices, t.texels, t.ws, s, t.filter),
         t.texture,
         t.filter,
         t.alpha
