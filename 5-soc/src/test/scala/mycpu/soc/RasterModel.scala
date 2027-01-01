@@ -15,12 +15,14 @@ package mycpu.soc
   * from the S, T and Q planes ([[texCoord]]), the texture planes of a triangle ([[texPlanes]]), and
   * texturing with the nearest texel.
   *
-  * Milestone 5: the level of the texture of each pixel ([[levelAt]]) and the mix of four
-  * texels ([[texelAt]]).
+  * Milestone 5: the level of the texture of each pixel ([[levelAt]]), the mix of four texels
+  * ([[texelAt]]), and the blend modes ([[blend]]).
   */
 object RasterModel {
   import Rasterizer.{
+    Add,
     AllTexels,
+    Alpha,
     ChannelMax,
     ColorFracBits,
     ColorPlanes,
@@ -29,6 +31,7 @@ object RasterModel {
     Height,
     Levels,
     LevelStart,
+    Multiply,
     Opaque,
     Pixels,
     TexBits,
@@ -245,6 +248,13 @@ object RasterModel {
   /** The R, G and B of a texel, 0xRRGGBB. */
   def channels(texel: Int): Seq[Int] = Seq((texel >> 16) & 0xff, (texel >> 8) & 0xff, texel & 0xff)
 
+  /** One channel of a new color and the old one, by the blend mode ([[Rasterizer.Opaque]] and on). */
+  def blend(mode: Int, alpha: Int, now: Int, old: Int): Int =
+    if (mode == Alpha) now * alpha / 255 + old * (255 - alpha) / 255
+    else if (mode == Add) math.min(ChannelMax, now + old)
+    else if (mode == Multiply) now * old / 255
+    else now
+
   /** A triangle to draw, with its planes and its per-triangle state ([[RasterDraw]]). */
   final case class Draw(
       setup: Setup,
@@ -255,7 +265,8 @@ object RasterModel {
       zWrite: Boolean = true,
       tex: TexPlanes = NoTex,
       texture: Boolean = false,
-      filter: Boolean = false
+      filter: Boolean = false,
+      alpha: Int = ChannelMax
   )
 
   /** Setup of a whole triangle, from its vertices and the values at each; None when it is skipped. */
@@ -270,7 +281,8 @@ object RasterModel {
         t.zWrite,
         texPlanes(t.vertices, t.texels, t.ws, s),
         t.texture,
-        t.filter
+        t.filter,
+        t.alpha
       )
     }
 
@@ -352,7 +364,7 @@ object RasterModel {
     var frameCount = 0L
     def back: Int  = 1 - front
 
-    /** The R, G and B of the pixel (x, y) of `d`. */
+    /** The R, G and B of the pixel (x, y) of `d`, before blending. */
     def shadeAt(d: Draw, x: Int, y: Int): Seq[Int] = {
       val gouraud = gouraudAt(d, x, y)
       if (!d.texture) return gouraud
@@ -361,14 +373,27 @@ object RasterModel {
       for (k <- 0 until ColorPlanes) yield modulate(texel(k), gouraud(k))
     }
 
+    /** The RGB565 color that pixel `p` gets when the R, G and B of `now` are blended with what is
+      * there. The stored color has 5, 6 and 5 bits; the low bits of 8 repeat the high ones.
+      */
+    def blendAt(d: Draw, p: Int, now: Seq[Int]): Int = {
+      val stored    = color(back)(p)
+      val (r, g, b) = (stored >> 11, (stored >> 5) & 63, stored & 31)
+      val old       = Seq(r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2)
+      pack(
+        blend(d.mode, d.alpha, now(0), old(0)),
+        blend(d.mode, d.alpha, now(1), old(1)),
+        blend(d.mode, d.alpha, now(2), old(2))
+      )
+    }
+
     def draw(d: Draw): Unit =
       for (p <- coverage(d.setup)) {
         val (x, y) = (p % Width, p / Width)
         val z      = depthAt(d, x, y)
         val pass   = !d.zTest || (if (d.mode == Opaque) z < depth(p) else z <= depth(p))
         if (pass) {
-          val Seq(r, g, b) = shadeAt(d, x, y)
-          color(back)(p) = pack(r, g, b)
+          color(back)(p) = blendAt(d, p, shadeAt(d, x, y))
           if (d.zWrite && d.mode == Opaque) depth(p) = z
         }
       }

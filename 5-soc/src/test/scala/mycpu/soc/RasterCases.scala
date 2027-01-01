@@ -17,6 +17,7 @@ object RasterCases {
     *   - colors: R, G and B, 0 to 255
     *   - texels: the texture coordinates, in texels
     *   - ws: w of clip space, the distance from the camera
+    *   - mode and alpha: the blend mode, and how much of the new color mode 1 takes, 0 to 255
     *   - filter: choose a level of the texture for each pixel, and mix four texels
     */
   final case class Triangle(
@@ -29,7 +30,8 @@ object RasterCases {
       zTest: Boolean = true,
       zWrite: Boolean = true,
       texture: Boolean = false,
-      filter: Boolean = false
+      filter: Boolean = false,
+      alpha: Int = ChannelMax
   )
 
   val Red   = Seq(255.0, 0.0, 0.0)
@@ -300,7 +302,8 @@ object RasterCases {
         zTest = chance(0.9),
         zWrite = chance(0.9),
         texture = chance(0.8),
-        filter = chance(0.7)
+        filter = chance(0.7),
+        alpha = rng.nextInt(ChannelMax + 1)
       )
       all += t
       if (RasterModel.setup(t.vertices).isDefined) drawn += 1

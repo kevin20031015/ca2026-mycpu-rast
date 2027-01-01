@@ -25,7 +25,9 @@ import scala.collection.mutable.ArrayBuffer
   */
 class RasterizerSpec extends AnyFlatSpec with ChiselSim {
   import Rasterizer.{
+    Add,
     AllTexels,
+    Alpha,
     ChannelMax,
     ColorFracBits,
     DepthFracBits,
@@ -33,6 +35,8 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     Height,
     Levels,
     LevelStart,
+    Multiply,
+    Opaque,
     Pixels,
     TexSize,
     UvFracBits,
@@ -297,6 +301,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       b.draw.zWrite.poke(d.zWrite.B)
       b.draw.texture.poke(d.texture.B)
       b.draw.filter.poke(d.filter.B)
+      b.draw.alpha.poke(d.alpha.U)
       b.draw.uvShift.poke(d.tex.uvShift.U)
       pokeSetup(b.draw.setup, d.setup, d.z, d.color, d.tex)
     }
@@ -805,7 +810,7 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
     Seq.fill(AllTexels)(rng.nextInt(1 << 24))
   }
 
-  behavior of "RasterCore levels and filtering (milestone 5)"
+  behavior of "RasterCore levels, filtering and blending (milestone 5)"
 
   it should "show every texel of every level, each level drawn at its own size" in {
     // 21,845 texels of random colors. A pixel of level l lies exactly on one texel, at
@@ -944,6 +949,80 @@ class RasterizerSpec extends AnyFlatSpec with ChiselSim {
       swap(c, f)
       compare(c, f, everyPixel, "mixed texels")
       info(s"${cases.size} positions worked out by hand")
+    }
+  }
+
+  it should "blend with the color that is there by the four modes" in {
+    // The old color, the new one, the mode, alpha, and the RGB565 color worked out by hand. The old
+    // color is stored in 5, 6 and 5 bits: (200, 100, 50) is kept as 25, 25, 6 and read as (206, 101, 49)
+    val old   = Seq(200.0, 100.0, 50.0)
+    val grey  = Seq(100.0, 100.0, 100.0)
+    val half  = Seq(128.0, 128.0, 128.0)
+    val cases = Seq(
+      (old, grey, Opaque, 0, 0x632c),     // the new color, whatever alpha is: 12, 25, 12
+      (old, grey, Alpha, 255, 0x632c),    // all of the new color
+      (old, grey, Alpha, 0, 0xcb26),      // none of it: the old color, unchanged
+      (Red, Blue, Alpha, 128, 0x7810),    // red 255 * 127 / 255 = 127, blue 255 * 128 / 255 = 128: 15, 0, 16
+      (old, grey, Add, 0, 0xfe52),        // 306, 201, 149, and red stops at 255: 31, 50, 18
+      (old, half, Multiply, 0, 0x6183),   // 206 * 128 / 255 = 103, 101 * 128 / 255 = 50, 49 * 128 / 255 = 24: 12, 12, 3
+      (old, White, Multiply, 0, 0xcb26),  // white leaves the old color as it is
+      (White, grey, Multiply, 0, 0x632c), // and white under it gives the new color
+      (Red, White, Add, 0, 0xffff)        // 510, 255, 255
+    )
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+      clear(c, f, Clear(color = true, depth = true))
+      for (((under, over, mode, alpha, want), k) <- cases.zipWithIndex) {
+        val corners = Seq(corner(34 * k + 2, 2), corner(34 * k + 2, 32), corner(34 * k + 32, 2))
+        val first   = ready(flat(corners, 1000, under))
+        // The second one lies at the same depth: opaque would fail there, so it gets no depth test
+        val second = ready(flat(corners, 1000, over).copy(mode = mode, alpha = alpha, zTest = mode != Opaque))
+        draw(c, f, first)
+        draw(c, f, second)
+        for (p <- coverage(second.setup)) {
+          val got = f.color(f.back)(p)
+          assert(got == want, f"case $k: the model gives 0x$got%04x, want 0x$want%04x")
+        }
+      }
+      waitIdle(c)
+      swap(c, f)
+      compare(c, f, everyPixel, "the blend modes")
+      info(s"${cases.size} colors worked out by hand")
+    }
+  }
+
+  it should "blend over a triangle that was drawn just before" in {
+    simulate(new RasterCore) { c =>
+      init(c)
+      val f = new Frame
+
+      // A scan range of one pixel, (0,0), ten times in a row: a triangle starts every 2 cycles, while the
+      // pixels of the ones before it are still on their way. Each adds 8 to every channel
+      val step  = Seq(8.0, 8.0, 8.0)
+      val dot   = Seq((0L, 0L), (47L, 0L), (0L, 47L))
+      val added = ready(flat(dot, 500, step).copy(mode = Add))
+      assert(area(added.setup) == 1 && coverage(added.setup) == Seq(pixel(0, 0)))
+      clear(c, f, Clear(color = true, depth = true))
+      for (_ <- 0 until 10) {
+        draw(c, f, added)
+      }
+      waitIdle(c)
+      swap(c, f)
+      compare(c, f, everyPixel, "one pixel, ten times")
+      assert(f.color(f.front)(pixel(0, 0)) == 0x528a, "the pixel holds 10 times 8: 10, 20, 10")
+
+      // A picture with a gradient, then the same triangles at once in each mode
+      for (mode <- 0 to 3) {
+        clear(c, f, Clear(color = true, depth = true, colorValue = 0x7bef))
+        for (t <- RasterCases.ScreenGradient) {
+          draw(c, f, ready(t))
+          draw(c, f, ready(t.copy(mode = mode, alpha = 100)))
+        }
+        waitIdle(c)
+        swap(c, f)
+        compare(c, f, everyPixel, s"a triangle over itself in mode $mode")
+      }
     }
   }
 

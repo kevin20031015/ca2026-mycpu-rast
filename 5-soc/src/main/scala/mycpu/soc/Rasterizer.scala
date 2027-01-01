@@ -39,8 +39,13 @@ object Rasterizer {
   /** A stored color: RGB565 (red in bits 15 to 11, green 10 to 5, blue 4 to 0). */
   val ColorBits = 16
 
-  /** Blend mode 0, opaque: the only mode that writes depth, and the only one that tests with `<`. */
-  val Opaque = 0
+  /** The blend modes: how a new color is combined with the stored one. Mode 0 is the only one that
+    * writes depth, and the only one that tests with `<`.
+    */
+  val Opaque   = 0 // new
+  val Alpha    = 1 // new * alpha / 255 + old * (255 - alpha) / 255
+  val Add      = 2 // new + old, at most 255
+  val Multiply = 3 // new * old / 255
 
   /** The texture: 128 x 128 texels. A texel coordinate is 0 to 127 (7 bits). */
   val TexSize = 128
@@ -252,11 +257,14 @@ object RasterOp extends ChiselEnum {
   val Draw, Clear, Swap, Texel = Value
 }
 
-/** A triangle to draw, and how to test and write its depth and use the texture. */
+/** A triangle to draw, and how to test and write its depth, use the texture and blend its color. */
 class RasterDraw extends Bundle {
 
-  /** Blend mode, 0 to 3. It only chooses the depth rule. */
+  /** Blend mode, 0 to 3 ([[Rasterizer.Opaque]] and the three after it). */
   val mode = UInt(2.W)
+
+  /** How much of the new color mode 1 takes: 0 is none, 255 is all. One value for the triangle. */
+  val alpha = UInt(8.W)
 
   /** Depth test on. When off, every pixel passes. */
   val zTest = Bool()
@@ -314,6 +322,7 @@ class RasterPixel extends Bundle {
   val t       = SInt(Rasterizer.PlaneBits.W)
   val level   = UInt(Rasterizer.LevelBits.W) // of the texture; 0 when the filter is off
   val mode    = UInt(2.W)
+  val alpha   = UInt(8.W)
   val zTest   = Bool()
   val zWrite  = Bool()
   val texture = Bool()
@@ -321,7 +330,7 @@ class RasterPixel extends Bundle {
   val uvShift = UInt(Rasterizer.UvShiftBits.W)
 }
 
-/** Milestones 2 to 5: the buffers, the depth test, clear, swap, and the texture.
+/** Milestones 2 to 5: the buffers, the depth test, clear, swap, the texture, and blending.
   *
   * Three on-chip buffers of 320 x 240 words of 16 bits: color buffers 0 and 1 (one is shown, the
   * front; the other is drawn into, the back) and one depth buffer. One texture of 128 x 128 texels,
@@ -369,6 +378,7 @@ class RasterCore extends Module {
 
   // The settings of the triangle being scanned; each pixel takes a copy in step 1
   val mode    = Reg(UInt(2.W))
+  val alpha   = Reg(UInt(8.W))
   val zTest   = Reg(Bool())
   val zWrite  = Reg(Bool())
   val texture = Reg(Bool())
@@ -429,6 +439,7 @@ class RasterCore extends Module {
   when(io.cmd.fire) {
     when(cmd.op === RasterOp.Draw) {
       mode    := cmd.draw.mode
+      alpha   := cmd.draw.alpha
       zTest   := cmd.draw.zTest
       zWrite  := cmd.draw.zWrite
       texture := cmd.draw.texture
@@ -509,6 +520,7 @@ class RasterCore extends Module {
   pixel1.t       := frag.bits.t
   pixel1.level   := Mux(filter, level, 0.U)
   pixel1.mode    := mode
+  pixel1.alpha   := alpha
   pixel1.zTest   := zTest
   pixel1.zWrite  := zWrite
   pixel1.texture := texture
@@ -530,7 +542,7 @@ class RasterCore extends Module {
   valid5 := valid4
   pixel5 := pixel4
 
-  // ---- Step 5: the texel coordinates; read the texels and the stored depth ----
+  // ---- Step 5: the texel coordinates; read the texels, the stored depth and the old color ----
 
   // The reciprocal of this pixel's Q is here: 1/Q is about y / 2^(17 + e). In texels with 9
   // fraction bits, u = S / Q * 2^uvShift * 2^9 = S * y * 2^uvShift / 2^(8 + e). It is computed as
@@ -571,9 +583,12 @@ class RasterCore extends Module {
     texel6(b) := texMem(b).read(bankAddress(pixel5.level, col, row), valid5)
   }
 
-  // The depth that is there now. It is read one cycle before this pixel writes, and there is a free
-  // cycle between two triangles, so a triangle always sees what the one before wrote
+  // The depth and the color that are there now. They are read one cycle before this pixel writes, and
+  // there is a free cycle between two triangles, so a triangle always sees what the one before wrote.
+  // Do not read them earlier. One cycle earlier, a read can meet the write before it in the same cycle,
+  // and what a memory gives then is not defined. The simulation gives the new value, so no test fails
   val stored6 = depthMem.read(pixel5.addr, valid5)
+  val color6  = Mux(front === 1.U, colorMem0.read(pixel5.addr, valid5), colorMem1.read(pixel5.addr, valid5))
 
   valid6 := valid5
   pixel6 := pixel5
@@ -611,8 +626,26 @@ class RasterCore extends Module {
   val green = Mux(pixel6.texture, times(mix(15), pixel6.green), pixel6.green)
   val blue  = Mux(pixel6.texture, times(mix(7), pixel6.blue), pixel6.blue)
 
+  // The old color, from 5, 6 and 5 bits back to 8: the low bits repeat the high ones, so that 0 stays
+  // 0 and the largest value becomes 255
+  val oldRed   = Cat(color6(15, 11), color6(15, 13))
+  val oldGreen = Cat(color6(10, 5), color6(10, 9))
+  val oldBlue  = Cat(color6(4, 0), color6(4, 2))
+
+  /** One channel of the new color and the old one, by the blend mode. */
+  def blend(now: UInt, old: UInt): UInt = {
+    val sum = now +& old
+    MuxLookup(pixel6.mode, now)(
+      Seq(
+        Alpha.U    -> (times(now, pixel6.alpha) + times(old, 255.U - pixel6.alpha)),
+        Add.U      -> Mux(sum > ChannelMax.U, ChannelMax.U, sum(7, 0)),
+        Multiply.U -> times(now, old)
+      )
+    )
+  }
+
   // RGB565: the top 5 bits of red, 6 of green, 5 of blue
-  val color = Cat(red(7, 3), green(7, 2), blue(7, 3))
+  val color = Cat(blend(red, oldRed)(7, 3), blend(green, oldGreen)(7, 2), blend(blue, oldBlue)(7, 3))
 
   // Mode 0 passes only when nearer (<); modes 1 to 3 also pass on a tie (<=)
   val opaque  = pixel6.mode === Opaque.U
