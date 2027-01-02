@@ -134,6 +134,15 @@ object RasterOracle {
     above + (y - row) * (below - above)
   }
 
+  /** One channel of a new color and an old one (0 to 255), blended by the formula of OpenGL. */
+  def blended(mode: Int, alpha: Int, now: Int, old: Int): Double =
+    mode match {
+      case 0 => now
+      case 1 => now * (alpha / 255.0) + old * (1 - alpha / 255.0)
+      case 2 => math.min(255.0, now.toDouble + old)
+      case 3 => now * (old / 255.0)
+    }
+
   /** An exact value as it is stored: rounded down, and kept within 0 to `max`. */
   def stored(value: Double, max: Int): Int = math.floor(math.min(max.toDouble, math.max(0.0, value))).toInt
 

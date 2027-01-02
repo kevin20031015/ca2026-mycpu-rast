@@ -9,7 +9,7 @@ import org.scalatest.flatspec.AnyFlatSpec
   * the same triangles.
   */
 class RasterOracleSpec extends AnyFlatSpec {
-  import Rasterizer.{ChannelMax, DepthMax, TexSize, UvFracBits, Width}
+  import Rasterizer.{AllTexels, ChannelMax, DepthMax, Levels, LevelStart, TexSize, UvFracBits, Width}
 
   /** How far the model may be from the exact values (task page, "Bit-exact model"): 1 in a stored
     * depth, 1 in a color channel of 8 bits, and 1/16 texel.
@@ -30,11 +30,21 @@ class RasterOracleSpec extends AnyFlatSpec {
     var colorWorst = 0
     var colorOff   = 0
     var texelWorst = 0.0
+    var filtered   = 0
+    var levelOff   = 0
+    var mixWorst   = 0
+    var mixOff     = 0
 
     def report: String = {
-      val skips = if (skipped > 0) s" ($skipped skipped)" else ""
+      val skips  = if (skipped > 0) s" ($skipped skipped)" else ""
+      val filter =
+        if (filtered == 0) ""
+        else
+          s"; $filtered filtered pixels: $levelOff on a level boundary took the other level, " +
+            s"filtered color $mixWorst (in $mixOff channels)"
       f"$triangles triangles$skips, $pixels pixels, coverage equal; largest differences: " +
-        f"depth $depthWorst (at $depthOff pixels), color $colorWorst (in $colorOff channels), texel $texelWorst%.4f"
+        f"depth $depthWorst (at $depthOff pixels), color $colorWorst (in $colorOff channels), texel $texelWorst%.4f" +
+        filter
     }
   }
 
@@ -54,6 +64,60 @@ class RasterOracleSpec extends AnyFlatSpec {
         s"and draws ${extra.size} too many, first ${extra.toSeq.sorted.headOption.map(at)}"
     )
     assert(got.size == want.size, s"$what: the model draws a pixel twice")
+  }
+
+  /** A texture that changes slowly, so that a small difference in the coordinates gives a small
+    * difference in the color: red goes up by 4 per column to the middle of the level and down again,
+    * green does the same per row, and blue tells the level.
+    */
+  private def smooth(level: Int, col: Int, row: Int): Seq[Int] = {
+    val size = TexSize >> level
+    Seq(4 * math.min(col, size - col), 4 * math.min(row, size - row), 32 * level)
+  }
+
+  private val smoothTexture = {
+    val all = new Array[Int](AllTexels)
+    for (level <- 0 until Levels) {
+      val size = TexSize >> level
+      for (row <- 0 until size; col <- 0 until size) {
+        val Seq(r, g, b) = smooth(level, col, row).map(math.min(_, ChannelMax))
+        all(LevelStart(level) + row * size + col) = (r << 16) | (g << 8) | b
+      }
+    }
+    all
+  }
+
+  /** Compares the level and the filtered color of one pixel with the exact ones. */
+  private def checkFilter(what: String, d: RasterModel.Draw, exact: RasterOracle.Pixel, tally: Tally): Unit = {
+    val x     = exact.p % Width
+    val y     = exact.p / Width
+    val level = RasterModel.levelAt(d, x, y)
+    val want  = RasterOracle.level(exact.scale)
+    tally.filtered += 1
+    if (level != want) {
+      // The planes are rounded, so within 1/1000 of a boundary either level is right
+      val boundary = math.pow(2, math.max(level, want))
+      assert(
+        math.abs(level - want) == 1 && math.abs(exact.scale / boundary - 1) < 0.001,
+        s"$what: ${at(exact.p)} takes level $level, exactly ${exact.scale} texels per pixel"
+      )
+      tally.levelOff += 1
+    }
+    val (u, v) = RasterModel.uvAt(d, x, y)
+    val got    = RasterModel.texelAt(smoothTexture, level, u, v, d.filter)
+    for (k <- 0 until 3) {
+      val mixed = RasterOracle.mixed(
+        exact.u,
+        exact.v,
+        level,
+        TexSize >> level,
+        (col, row) => math.min(smooth(level, col, row)(k), ChannelMax).toDouble
+      )
+      val diff = math.abs(got(k) - RasterOracle.stored(mixed, ChannelMax))
+      assert(diff <= ColorLimit, s"$what: the filtered channel $k at ${at(exact.p)} is ${got(k)}, exactly $mixed")
+      tally.mixWorst = math.max(tally.mixWorst, diff)
+      if (diff != 0) tally.mixOff += 1
+    }
   }
 
   /** Compares the model with the oracle on one triangle, and adds it to `tally`. */
@@ -97,6 +161,7 @@ class RasterOracleSpec extends AnyFlatSpec {
             s"$what: the texel coordinates at ${at(p)} are (${u / scale}, ${v / scale}), exactly (${exact.u}, ${exact.v})"
           )
           tally.texelWorst = math.max(tally.texelWorst, texelDiff)
+          if (t.filter) checkFilter(what, d, exact, tally)
         }
     }
   }
@@ -129,6 +194,36 @@ class RasterOracleSpec extends AnyFlatSpec {
     }
     assert(tally.triangles - tally.skipped == 1000)
     info(tally.report)
+  }
+
+  it should "agree with the oracle on 5,000 thin triangles, seed 4, with the filter on and off" in {
+    val triangles = RasterCases.thin(5000)
+    for (filter <- Seq(true, false)) {
+      val name  = if (filter) "filter on" else "filter off"
+      val tally = new Tally
+      for ((t, k) <- triangles.zipWithIndex) {
+        check(s"thin triangle $k, $name", t.copy(filter = filter), tally)
+      }
+      info(s"$name: ${tally.report}")
+    }
+  }
+
+  it should "blend within 1 of the exact formula, for every new and old value, mode and alpha" in {
+    var cases = 0L
+    var off   = 0L
+    for (mode <- 0 to 3) {
+      // Only mode 1 uses alpha
+      for (alpha <- if (mode == 1) 0 to ChannelMax else Seq(77)) {
+        for (now <- 0 to ChannelMax; old <- 0 to ChannelMax) {
+          val got  = RasterModel.blend(mode, alpha, now, old)
+          val want = math.floor(RasterOracle.blended(mode, alpha, now, old) + 1e-9).toInt
+          if (math.abs(got - want) > 1) fail(s"mode $mode, alpha $alpha: $now over $old gives $got, want $want")
+          if (got != want) off += 1
+          cases += 1
+        }
+      }
+    }
+    info(s"$cases cases, largest difference 1 (in $off cases)")
   }
 
   it should "draw every pixel on a shared edge exactly once, on 1,000 random pairs, seed 2" in {
